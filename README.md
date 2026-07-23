@@ -3,7 +3,7 @@
 
 [![Discord](https://img.shields.io/discord/1410233136846995519?label=chat&logo=discord&logoColor=white&style=flat-square&color=7289DA)](https://discord.gg/Ezzk8PnGR5)
 ![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)
-![Rust](https://img.shields.io/badge/rust-1.97.0+-orange.svg)
+![Rust](https://img.shields.io/badge/rust-1.93+-orange.svg)
 ![Version](https://img.shields.io/badge/version-0.19.0-brightgreen.svg)
 [![codecov](https://codecov.io/github/wmaslonek/guardian-db/branch/main/graph/badge.svg?token=AKOZE17VN8)](https://codecov.io/github/wmaslonek/guardian-db)
 
@@ -20,6 +20,25 @@ GuardianDB is a decentralized, local-first database for apps that need peer-to-p
 synchronization, offline-first operation, and high performance. Every node keeps a full
 local replica: reads and writes are local (no server round-trip), and changes converge
 across peers automatically over [Iroh](https://www.iroh.computer/).
+
+## tixim integration (this fork)
+
+This is the `poelzi/guardian-db` fork consumed by tixim as a git-pinned
+dependency (spec `064-guardian-db-primitive`). Branch `tixim-integration`,
+based on upstream `v0.19.0`. Fork deltas:
+
+- **MSRV**: `rust-version` lowered `1.97.0` → `1.93`. Validated: full
+  `cargo check` and the complete test suite (857/857 passed, 5 expected
+  skips) run green on rustc 1.93.1. No 1.94+ language features are used.
+- **Dependency hygiene**: `tempfile` → dev-dependencies (test-only);
+  `ratatui` → optional behind the `sentinel` feature (only the
+  `guardian-sentinel` panel binary uses it).
+- **`serde_cbor`** (RUSTSEC-2021-0127, unmaintained) is retained: it is the
+  wire/persistence codec for manifests and direct-channel messages, and a
+  codec swap needs a dedicated compatibility-fenced migration (tracked as a
+  fork issue).
+
+Baseline test results and consumer notes: [`TIXIM-BASELINE.md`](TIXIM-BASELINE.md).
 
 ## Powered by Iroh
 
