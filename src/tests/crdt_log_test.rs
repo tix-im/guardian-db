@@ -11,6 +11,7 @@ mod tests {
     use crate::log::lamport_clock::LamportClock;
     use crate::p2p::network::client::IrohClient;
     use crate::p2p::network::config::ClientConfig;
+    use ed25519_dalek::{Signer, SigningKey};
     use iroh_blobs::Hash;
     use std::sync::Arc;
 
@@ -63,10 +64,114 @@ mod tests {
         )
     }
 
+    fn signed_identity(seed: u8) -> (Identity, SigningKey) {
+        let mut secret = [0u8; 32];
+        secret[0] = seed;
+        let signer = SigningKey::from_bytes(&secret);
+        let pub_key = hex::encode(signer.verifying_key().to_bytes());
+        (
+            Identity::new(&pub_key, &pub_key, Signatures::new("", "")),
+            signer,
+        )
+    }
+
+    async fn sign_and_hash(client: &IrohClient, entry: &mut Entry, signer: &SigningKey) {
+        entry.sig = Some(
+            signer
+                .sign(&entry.signing_bytes().unwrap())
+                .to_bytes()
+                .to_vec(),
+        );
+        let hash = Entry::hash_entry(client, entry).await.unwrap();
+        entry.set_hash(&hash);
+    }
+
     #[tokio::test]
     async fn set_id() {
         let log = Log::new(client().await, identity1(), LogOptions::new().id("ABC"));
         assert_eq!(log.id(), "ABC");
+    }
+
+    #[tokio::test]
+    async fn unsigned_signed_version_entry_is_rejected() {
+        let client = client().await;
+        let (identity, _signer) = signed_identity(1);
+        let mut log = Log::new(
+            client.clone(),
+            identity.clone(),
+            LogOptions::new().id("signed"),
+        );
+        let mut entry = Entry::new(identity, "signed", b"entry", &[], None);
+        let hash = Entry::hash_entry(&client, &entry).await.unwrap();
+        entry.set_hash(&hash);
+
+        assert!(!log.add_entry(entry));
+        assert!(log.is_empty());
+    }
+
+    #[tokio::test]
+    async fn forged_author_entry_is_rejected() {
+        let client = client().await;
+        let (claimed_identity, _claimed_signer) = signed_identity(2);
+        let (_actual_identity, actual_signer) = signed_identity(3);
+        let mut log = Log::new(
+            client.clone(),
+            claimed_identity.clone(),
+            LogOptions::new().id("signed"),
+        );
+        let mut entry = Entry::new(claimed_identity, "signed", b"entry", &[], None);
+        sign_and_hash(&client, &mut entry, &actual_signer).await;
+
+        assert!(!log.add_entry(entry));
+        assert!(log.is_empty());
+    }
+
+    #[tokio::test]
+    async fn entries_by_author_since_filters_to_boundary() {
+        let client = client().await;
+        let (alice, alice_signer) = signed_identity(4);
+        let (bob, bob_signer) = signed_identity(5);
+        let mut log = Log::new(
+            client.clone(),
+            alice.clone(),
+            LogOptions::new().id("signed"),
+        );
+
+        let mut base = Entry::new(
+            alice.clone(),
+            "signed",
+            b"base",
+            &[],
+            Some(LamportClock::new("a").set_time(1)),
+        );
+        sign_and_hash(&client, &mut base, &alice_signer).await;
+        let base_hash = *base.hash();
+        assert!(log.add_entry(base.clone()));
+
+        let mut alice_entry = Entry::new(
+            alice.clone(),
+            "signed",
+            b"alice",
+            &[EntryOrHash::Hash(base_hash)],
+            Some(LamportClock::new("a").set_time(2)),
+        );
+        sign_and_hash(&client, &mut alice_entry, &alice_signer).await;
+        assert!(log.add_entry(alice_entry.clone()));
+
+        let mut bob_entry = Entry::new(
+            bob.clone(),
+            "signed",
+            b"bob",
+            &[EntryOrHash::Hash(*alice_entry.hash())],
+            Some(LamportClock::new("b").set_time(3)),
+        );
+        sign_and_hash(&client, &mut bob_entry, &bob_signer).await;
+        assert!(log.add_entry(bob_entry));
+
+        let alice_pubkey = hex::decode(alice.pub_key()).unwrap();
+        let entries = log.entries_by_author_since(&alice_pubkey, &[base_hash]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].payload(), b"alice");
     }
 
     #[tokio::test]
