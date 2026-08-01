@@ -156,7 +156,7 @@ pub struct Entry {
     pub next: Vec<Hash>,
     pub v: u32,
     pub clock: LamportClock,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub sig: Option<Vec<u8>>,
     // Optional field to store the identity associated with the entry.
     pub identity: Option<Arc<Identity>>,

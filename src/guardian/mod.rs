@@ -25,7 +25,10 @@ pub struct GuardianDB {
 impl GuardianDB {
     /// Creates a new GuardianDB instance.
     pub async fn new(client: IrohClient, options: Option<NewGuardianDBOptions>) -> Result<Self> {
-        use crate::log::identity::{DefaultIdentificator, Identificator};
+        use crate::log::identity::{Identity, Signatures};
+        use crate::log::identity_provider::GuardianDBIdentityProvider;
+
+        let mut options = options;
 
         // Determine the data directory for persisting the identity
         let directory = options
@@ -45,23 +48,50 @@ impl GuardianDB {
                     }
                     Err(e) => {
                         tracing::warn!("Failed to deserialize identity file, creating new: {}", e);
-                        let mut identificator = DefaultIdentificator::new();
-                        let id = identificator.create(&client.node_id().to_string());
+                        let provider = GuardianDBIdentityProvider::new();
+                        let node_id = client.node_id().to_string();
+                        let pub_sig = hex::encode(provider.identity_signature(&node_id));
+                        let id = Identity::new(
+                            &node_id,
+                            &provider.identity_public_key_hex(),
+                            Signatures::new("", &pub_sig),
+                        );
+                        options
+                            .get_or_insert_with(NewGuardianDBOptions::default)
+                            .identity_provider = Some(Arc::new(provider));
                         Self::save_identity(&identity_path, &id);
                         id
                     }
                 },
                 Err(e) => {
                     tracing::warn!("Failed to read identity file, creating new: {}", e);
-                    let mut identificator = DefaultIdentificator::new();
-                    let id = identificator.create(&client.node_id().to_string());
+                    let provider = GuardianDBIdentityProvider::new();
+                    let node_id = client.node_id().to_string();
+                    let pub_sig = hex::encode(provider.identity_signature(&node_id));
+                    let id = Identity::new(
+                        &node_id,
+                        &provider.identity_public_key_hex(),
+                        Signatures::new("", &pub_sig),
+                    );
+                    options
+                        .get_or_insert_with(NewGuardianDBOptions::default)
+                        .identity_provider = Some(Arc::new(provider));
                     Self::save_identity(&identity_path, &id);
                     id
                 }
             }
         } else {
-            let mut identificator = DefaultIdentificator::new();
-            let id = identificator.create(&client.node_id().to_string());
+            let provider = GuardianDBIdentityProvider::new();
+            let node_id = client.node_id().to_string();
+            let pub_sig = hex::encode(provider.identity_signature(&node_id));
+            let id = Identity::new(
+                &node_id,
+                &provider.identity_public_key_hex(),
+                Signatures::new("", &pub_sig),
+            );
+            options
+                .get_or_insert_with(NewGuardianDBOptions::default)
+                .identity_provider = Some(Arc::new(provider));
             Self::save_identity(&identity_path, &id);
             id
         };

@@ -403,11 +403,12 @@ impl GuardianDB {
                 }
             } else {
                 let secret_key = iroh::SecretKey::generate();
-                let pub_key = hex::encode(secret_key.public().as_bytes());
-                options.identity_provider = Some(Arc::new(
-                    GuardianDBIdentityProvider::new_with_secret_key(secret_key),
-                ));
-                let new_id = Identity::new(&id, &pub_key, Signatures::new("", ""));
+                let identity_provider =
+                    Arc::new(GuardianDBIdentityProvider::new_with_secret_key(secret_key));
+                let pub_key = identity_provider.identity_public_key_hex();
+                let pub_sig = hex::encode(identity_provider.identity_signature(&id));
+                options.identity_provider = Some(identity_provider);
+                let new_id = Identity::new(&id, &pub_key, Signatures::new("", &pub_sig));
                 Self::save_identity_to_file(&identity_path, &new_id);
                 new_id
             }
