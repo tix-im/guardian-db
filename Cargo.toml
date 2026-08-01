@@ -140,7 +140,7 @@ bcrypt = { version = "0.19.3", optional = true }        # `sql` (crypt/bcrypt)
 chacha20poly1305 = { version = "0.11.0", optional = true } # `encryption` (XChaCha20-Poly1305 codec + keystore)
 
 # P2P networking (Iroh)
-iroh = "1.0.3"
+iroh = "1.0.2"
 iroh-io = "0.6.1"
 iroh-blobs = "0.103.0"
 iroh-gossip = "0.101.0"
