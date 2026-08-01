@@ -4,6 +4,8 @@ mod tests {
     use crate::log::LogOptions;
     use crate::log::entry::Entry;
     use crate::log::entry::EntryOrHash;
+    use crate::log::entry::EntryVerifyError;
+    use crate::log::entry::VerificationPolicy;
     use crate::log::identity::DefaultIdentificator;
     use crate::log::identity::Identificator;
     use crate::log::identity::Identity;
@@ -124,6 +126,93 @@ mod tests {
 
         assert!(!log.add_entry(entry));
         assert!(log.is_empty());
+    }
+
+    #[tokio::test]
+    async fn downgraded_unsigned_entry_is_rejected_under_require_signed() {
+        // Regression for the version-downgrade forgery path: a peer sets v = 1
+        // and omits the signature to claim any identity. Under RequireSigned
+        // (tixim's default, driven by the `entry-signing` feature) ingest must
+        // reject it rather than short-circuit to Ok on the legacy version.
+        let client = client().await;
+        let (victim_identity, _victim_signer) = signed_identity(6);
+        let mut log = Log::new(
+            client.clone(),
+            victim_identity.clone(),
+            LogOptions::new().id("signed"),
+        );
+
+        let mut entry = Entry::new(victim_identity, "signed", b"forged", &[], None);
+        entry.v = 1;
+        entry.sig = None;
+        let hash = Entry::hash_entry(&client, &entry).await.unwrap();
+        entry.set_hash(&hash);
+
+        // Explicit policy: the legacy version must fail closed when signed
+        // entries are required, but remain accepted for upstream compat.
+        assert_eq!(
+            entry.verify_with_policy(VerificationPolicy::RequireSigned),
+            Err(EntryVerifyError::MissingSignature)
+        );
+        assert!(
+            entry
+                .verify_with_policy(VerificationPolicy::AllowLegacyUnsigned)
+                .is_ok()
+        );
+
+        // And the ingest boundary (which uses the feature-gated default) drops it.
+        assert!(!log.add_entry(entry));
+        assert!(log.is_empty());
+    }
+
+    #[test]
+    fn signing_and_verify_throughput_smoke() {
+        // Perf sanity for T010 step 2: signing must not collapse oplog
+        // throughput. This isolates the crypto hot path (signing_bytes + Ed25519
+        // sign + verify) from iroh hashing/IO so the numbers are stable. Run
+        // with `--nocapture` to record throughput; the assertions only guard
+        // against an order-of-magnitude regression, not against machine speed.
+        const N: usize = 10_000;
+        let (identity, signer) = signed_identity(9);
+
+        let mut entries: Vec<Entry> = (0..N)
+            .map(|i| {
+                Entry::new(
+                    identity.clone(),
+                    "bench",
+                    format!("payload-{i}").as_bytes(),
+                    &[],
+                    Some(LamportClock::new("bench").set_time(i as u64)),
+                )
+            })
+            .collect();
+
+        let sign_start = std::time::Instant::now();
+        for entry in entries.iter_mut() {
+            entry.sign_with(&signer).expect("sign entry");
+        }
+        let sign_elapsed = sign_start.elapsed();
+
+        let verify_start = std::time::Instant::now();
+        for entry in &entries {
+            entry
+                .verify_with_policy(VerificationPolicy::RequireSigned)
+                .expect("verify entry");
+        }
+        let verify_elapsed = verify_start.elapsed();
+
+        let sign_per_sec = N as f64 / sign_elapsed.as_secs_f64();
+        let verify_per_sec = N as f64 / verify_elapsed.as_secs_f64();
+        println!(
+            "entry signing throughput: sign={sign_per_sec:.0} entries/s ({:?} for {N}), \
+             verify={verify_per_sec:.0} entries/s ({:?} for {N})",
+            sign_elapsed, verify_elapsed
+        );
+
+        // Ed25519 sign/verify is microseconds per op; a floor of 1k/s leaves a
+        // ~1000x margin so this never flakes on slow CI yet catches a collapse.
+        assert!(sign_per_sec > 1_000.0, "signing throughput collapsed");
+        assert!(verify_per_sec > 1_000.0, "verify throughput collapsed");
     }
 
     #[tokio::test]
