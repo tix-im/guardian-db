@@ -1158,6 +1158,7 @@ impl BaseStore {
             event_bus: None,
             index: None,
             access_controller: None,
+            identity_provider: None,
             cache: None,
             cache_destroy: None,
             replication_concurrency: None,
@@ -1201,8 +1202,9 @@ impl BaseStore {
         };
 
         // Create an IdentityProvider based on the store's identity.
-        let identity_provider =
-            Arc::new(GuardianDBIdentityProvider::new()) as Arc<dyn IdentityProvider>;
+        let identity_provider = opts.identity_provider.take().unwrap_or_else(|| {
+            Arc::new(GuardianDBIdentityProvider::new()) as Arc<dyn IdentityProvider>
+        });
 
         // --- 2. Creating the Components ---
         let id = address.to_string().to_string();
@@ -1602,6 +1604,17 @@ impl BaseStore {
                 continue;
             }
 
+            if let Err(err) = head.verify() {
+                warn!(
+                    entry_hash = %hex::encode(head.hash().as_bytes()),
+                    claimed_author = head.identity.as_ref().map(|identity| identity.pub_key()).unwrap_or("<missing>"),
+                    error = %err,
+                    store = %self.id,
+                    "Sync: rejecting invalid signed entry"
+                );
+                continue;
+            }
+
             // Create a new context for each iteration to avoid borrow issues.
             let head_ac_context = self.create_append_context();
 
@@ -1645,6 +1658,8 @@ impl BaseStore {
             self.sync_observer.emit_ready(Vec::new()).await;
             return Ok(());
         }
+
+        let verified_heads = self.fetch_missing_ancestors(verified_heads).await?;
 
         // Process the verified `heads` directly into the OpLog.
         debug!("Processing {} heads directly", verified_heads.len());
@@ -1711,6 +1726,57 @@ impl BaseStore {
         Ok(())
     }
 
+    async fn fetch_missing_ancestors(&self, heads: Vec<Entry>) -> Result<Vec<Entry>> {
+        const MAX_ANCESTOR_FETCH: usize = 1024;
+
+        let mut staged = heads;
+        let mut queued: Vec<Hash> = staged
+            .iter()
+            .flat_map(|entry| entry.next().to_vec())
+            .collect();
+        let mut seen: std::collections::HashSet<Hash> =
+            staged.iter().map(|entry| *entry.hash()).collect();
+        let mut fetched = 0usize;
+
+        while let Some(hash) = queued.pop() {
+            if seen.contains(&hash) || self.log_and_index.with_oplog(|oplog| oplog.has(&hash)) {
+                continue;
+            }
+            if fetched >= MAX_ANCESTOR_FETCH {
+                warn!(store = %self.id, max_depth = MAX_ANCESTOR_FETCH, "Sync: ancestor fetch bound reached");
+                return Err(GuardianError::Store(
+                    "ancestor fetch bound reached".to_string(),
+                ));
+            }
+
+            match Entry::from_hash(&self.client, &hash).await {
+                Ok(entry) => {
+                    entry.verify().map_err(|err| {
+                        GuardianError::Store(format!(
+                            "invalid fetched ancestor {}: {}",
+                            hex::encode(hash.as_bytes()),
+                            err
+                        ))
+                    })?;
+                    queued.extend(entry.next().iter().copied());
+                    seen.insert(*entry.hash());
+                    staged.push(entry);
+                    fetched += 1;
+                }
+                Err(err) => {
+                    warn!(store = %self.id, entry_hash = %hex::encode(hash.as_bytes()), error = %err, "Sync: failed to fetch missing ancestor");
+                    return Err(GuardianError::Store(format!(
+                        "missing ancestor {}",
+                        hex::encode(hash.as_bytes())
+                    )));
+                }
+            }
+        }
+
+        staged.sort_by(|a, b| a.clock().time().cmp(&b.clock().time()));
+        Ok(staged)
+    }
+
     /// The main method for adding data to the store. It serializes the operation,
     /// appends it to the OpLog, updates the index and the cache, and emits an event.
     #[instrument(level = "debug", skip(self, op, on_progress))]
@@ -1723,19 +1789,44 @@ impl BaseStore {
             .marshal()
             .map_err(|e| GuardianError::Store(format!("Unable to marshal operation: {}", e)))?;
 
-        // Use the new thread-safe architecture to add the entry.
-        // IMPORTANT: Use base64 to preserve binary data when storing as a string.
-        let new_entry = self.log_and_index.with_oplog_mut(|oplog| {
+        // Use base64 to preserve binary data when storing as a string.
+        let mut new_entry = self.log_and_index.with_oplog_mut(|oplog| {
             use base64::{Engine as _, engine::general_purpose};
             let data_str = general_purpose::STANDARD.encode(&data);
-            let entry = oplog.append(&data_str, Some(self.reference_count)).clone();
+            oplog.prepare_append(data_str.as_bytes(), Some(self.reference_count))
+        });
+
+        let signature = self
+            .identity_provider
+            .sign(
+                self.identity.as_ref(),
+                &new_entry.signing_bytes().map_err(|err| {
+                    GuardianError::Store(format!("Unable to serialize entry for signing: {}", err))
+                })?,
+            )
+            .await?;
+        new_entry.sig = Some(signature);
+        new_entry.verify().map_err(|err| {
+            GuardianError::Store(format!("Unable to verify newly signed entry: {}", err))
+        })?;
+        let hash = Entry::hash_entry(&self.client, &new_entry)
+            .await
+            .map_err(|err| GuardianError::Store(format!("Unable to hash entry: {}", err)))?;
+        new_entry.set_hash(&hash);
+
+        let new_entry = self.log_and_index.with_oplog_mut(|oplog| {
+            oplog
+                .commit_prepared_entry(new_entry.clone())
+                .map_err(|err| {
+                    GuardianError::Store(format!("Unable to append signed entry: {}", err))
+                })?;
             debug!(
                 "[ADD_OPERATION] After append: oplog.len()={}, oplog.heads().len()={}",
                 oplog.len(),
                 oplog.heads().len()
             );
-            entry
-        });
+            Ok::<Entry, GuardianError>(new_entry)
+        })?;
 
         // Update the index using the new architecture.
         self.update_index()

@@ -1,5 +1,5 @@
-use crate::log::entry::Entry;
 use crate::log::entry::EntryOrHash;
+use crate::log::entry::{Entry, EntryVerifyError};
 use crate::log::identity::Identity;
 use crate::log::lamport_clock::LamportClock;
 use crate::p2p::network::client::IrohClient;
@@ -244,6 +244,29 @@ impl Log {
     ///
     /// Returns a reference to the newly created, appended entry.
     pub fn append(&mut self, data: &str, n_ptr: Option<usize>) -> &Entry {
+        let mut entry = self.prepare_append(data.as_bytes(), n_ptr);
+
+        // Use a separate thread with a new Runtime to avoid "cannot start runtime from within a runtime".
+        let client_clone = self.client.clone();
+        let entry_clone = entry.clone();
+        let hash_result = std::thread::spawn(move || {
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(async move { Entry::hash_entry(&client_clone, &entry_clone).await })
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+
+        entry.set_hash(&hash_result);
+        let eh = *entry.hash();
+        self.commit_prepared_entry(entry)
+            .expect("prepared local append should be valid");
+
+        &self.entries[&eh]
+    }
+
+    pub fn prepare_append(&mut self, data: &[u8], n_ptr: Option<usize>) -> Entry {
         let mut t_new = self.clock.time();
         for h in &self.heads {
             t_new = max(t_new, h.clock().time());
@@ -264,33 +287,24 @@ impl Log {
         self.heads = Log::dedup(&self.heads);
         self.heads.append(&mut refs);
 
-        //should be created asynchronically in Client
-        let mut entry = Entry::new(
+        Entry::new(
             self.identity.clone(),
             &self.id,
-            data.as_bytes(),
+            data,
             &self
                 .heads
                 .iter()
                 .map(|x| EntryOrHash::Hash(*x.hash()))
                 .collect::<Vec<_>>()[..],
             Some(self.clock.clone()),
-        );
+        )
+    }
 
-        // Use a separate thread with a new Runtime to avoid "cannot start runtime from within a runtime".
-        let client_clone = self.client.clone();
-        let entry_clone = entry.clone();
-        let hash_result = std::thread::spawn(move || {
-            tokio::runtime::Runtime::new()
-                .unwrap()
-                .block_on(async move { Entry::hash_entry(&client_clone, &entry_clone).await })
-        })
-        .join()
-        .unwrap()
-        .unwrap();
-
-        entry.set_hash(&hash_result);
-        //should be queried asynchronically
+    pub fn commit_prepared_entry(
+        &mut self,
+        entry: Entry,
+    ) -> std::result::Result<bool, EntryVerifyError> {
+        entry.verify()?;
         if !self.access.can_access(&entry) {
             panic!(
                 "Could not append entry, key \"{}\" is not allowed to write in the log",
@@ -308,13 +322,22 @@ impl Log {
         self.heads.push(arc_entry);
         self.length += 1;
 
-        &self.entries[&eh]
+        Ok(true)
     }
 
     /// Adds an existing entry to the log, preserving its original hash.
     /// This is used during sync/replication to add entries received from other nodes.
     /// Returns true if the entry was added, false if it already exists.
     pub fn add_entry(&mut self, entry: Entry) -> bool {
+        if let Err(err) = entry.verify() {
+            tracing::warn!(
+                entry_hash = %hex::encode(entry.hash().as_bytes()),
+                claimed_author = entry.identity.as_ref().map(|identity| identity.pub_key()).unwrap_or("<missing>"),
+                error = %err,
+                "rejected invalid log entry"
+            );
+            return false;
+        }
         let hash = *entry.hash();
 
         // Check if entry already exists
@@ -353,6 +376,11 @@ impl Log {
             return None;
         }
         let new_items = other.diff(self);
+
+        if new_items.values().any(|entry| entry.verify().is_err()) {
+            tracing::warn!(log_id = %self.id, "rejected log join containing invalid entries");
+            return None;
+        }
 
         //something about identify provider and verification,
         //implement later
@@ -574,6 +602,52 @@ impl Log {
         let mut es = self.traverse(&self.heads, None, None);
         es.reverse();
         es
+    }
+
+    pub fn entries_since(&self, fork_heads: &[Hash]) -> Vec<Arc<Entry>> {
+        let boundaries: HashSet<Hash> = fork_heads.iter().copied().collect();
+        let mut stack = Log::dedup(&self.heads);
+        stack.sort_by(|a, b| (self.sort_fn)(a, b));
+        stack.reverse();
+        let mut traversed = HashSet::<Hash>::new();
+        let mut result = Vec::new();
+
+        while let Some(entry) = stack.pop() {
+            let hash = *entry.hash();
+            if boundaries.contains(&hash) || !traversed.insert(hash) {
+                continue;
+            }
+            for parent in entry.next() {
+                if let Some(parent_entry) = self.get(parent)
+                    && !boundaries.contains(parent)
+                    && !traversed.contains(parent)
+                {
+                    stack.push(parent_entry.clone());
+                }
+            }
+            if entry.verify().is_ok() {
+                result.push(entry);
+            }
+        }
+        result.sort_by(|a, b| (self.sort_fn)(a, b));
+        result
+    }
+
+    pub fn entries_by_author_since(
+        &self,
+        author_pubkey: &[u8],
+        fork_heads: &[Hash],
+    ) -> Vec<Arc<Entry>> {
+        self.entries_since(fork_heads)
+            .into_iter()
+            .filter(|entry| {
+                entry
+                    .identity
+                    .as_ref()
+                    .and_then(|identity| hex::decode(identity.pub_key()).ok())
+                    .is_some_and(|pubkey| pubkey == author_pubkey)
+            })
+            .collect()
     }
 
     pub fn heads(&self) -> Vec<Arc<Entry>> {

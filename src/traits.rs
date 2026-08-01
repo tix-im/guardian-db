@@ -918,6 +918,9 @@ pub struct NewStoreOptions {
     /// Access controller for permissions and authentication.
     pub access_controller: Option<Arc<dyn AccessController>>,
 
+    /// Provider holding the signer for the store identity.
+    pub identity_provider: Option<Arc<dyn crate::log::identity_provider::IdentityProvider>>,
+
     /// Base directory for data storage.
     pub directory: String,
 
@@ -996,6 +999,7 @@ impl Default for NewStoreOptions {
             event_bus: None,
             index: None,
             access_controller: None,
+            identity_provider: None,
             directory: String::new(),
             sort_fn: None,
             node_id,
