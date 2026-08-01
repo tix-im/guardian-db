@@ -108,9 +108,9 @@ encryption = ["dep:chacha20poly1305"]
 [dependencies]
 
 # Async runtime & concurrency
-async-trait = "0.1.91"
+async-trait = "0.1.89"
 async-stream = "0.3.6"
-futures = "0.3.33"
+futures = "0.3.32"
 futures-lite = "2.6.1"
 tokio = { version = "1.53.1", features = ["full"] }
 tokio-stream = "0.1.19"
