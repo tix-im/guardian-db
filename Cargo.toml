@@ -112,14 +112,14 @@ async-trait = "0.1.89"
 async-stream = "0.3.6"
 futures = "0.3.32"
 futures-lite = "2.6.1"
-tokio = { version = "1.53.1", features = ["full"] }
+tokio = { version = "1.52.3", features = ["full"] }
 tokio-stream = "0.1.19"
 tokio-util = "0.7.19"
 parking_lot = "0.12.4"
 
 # Serialization & encoding
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
 ciborium = "0.2" # CBOR (manifests, access lists)
 postcard = { version = "1.1.3", features = ["use-std"] }
 base64 = "0.23.0"
