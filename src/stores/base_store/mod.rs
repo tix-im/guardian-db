@@ -1728,7 +1728,25 @@ impl BaseStore {
 
     async fn fetch_missing_ancestors(&self, heads: Vec<Entry>) -> Result<Vec<Entry>> {
         const MAX_ANCESTOR_FETCH: usize = 1024;
+        self.fetch_missing_ancestors_bounded(heads, MAX_ANCESTOR_FETCH)
+            .await
+    }
 
+    /// Walks the `next` links of `heads`, fetching and verifying any referenced
+    /// ancestor entries that are missing from the local oplog, up to `max`
+    /// fetched entries. Returns the heads plus fetched ancestors sorted in
+    /// dependency (Lamport-clock) order so the caller can integrate parents
+    /// before children. On hitting the bound it errors WITHOUT mutating the
+    /// oplog, so a partial batch is never applied.
+    ///
+    /// `max` is a parameter (rather than only the module constant) so the bound
+    /// path is exercisable in tests without materializing thousands of entries.
+    pub(crate) async fn fetch_missing_ancestors_bounded(
+        &self,
+        heads: Vec<Entry>,
+        max: usize,
+    ) -> Result<Vec<Entry>> {
+        let max_ancestor_fetch = max;
         let mut staged = heads;
         let mut queued: Vec<Hash> = staged
             .iter()
@@ -1742,8 +1760,8 @@ impl BaseStore {
             if seen.contains(&hash) || self.log_and_index.with_oplog(|oplog| oplog.has(&hash)) {
                 continue;
             }
-            if fetched >= MAX_ANCESTOR_FETCH {
-                warn!(store = %self.id, max_depth = MAX_ANCESTOR_FETCH, "Sync: ancestor fetch bound reached");
+            if fetched >= max_ancestor_fetch {
+                warn!(store = %self.id, max_depth = max_ancestor_fetch, "Sync: ancestor fetch bound reached");
                 return Err(GuardianError::Store(
                     "ancestor fetch bound reached".to_string(),
                 ));
@@ -1773,7 +1791,7 @@ impl BaseStore {
             }
         }
 
-        staged.sort_by(|a, b| a.clock().time().cmp(&b.clock().time()));
+        staged.sort_by_key(|entry| entry.clock().time());
         Ok(staged)
     }
 

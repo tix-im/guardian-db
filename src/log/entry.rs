@@ -47,6 +47,47 @@ impl std::fmt::Display for EntryVerifyError {
 
 impl std::error::Error for EntryVerifyError {}
 
+/// Controls how [`Entry::verify`] treats legacy (`v < SIGNED_ENTRY_VERSION`)
+/// entries that predate per-entry signatures.
+///
+/// The default is chosen at compile time by the `entry-signing` feature: builds
+/// that opt into signing (tixim's consumption) default to [`RequireSigned`],
+/// while upstream builds without the feature stay permissive for their existing
+/// unsigned data. Making the default feature-driven is what gives the
+/// `entry-signing` flag its meaning — with it on, every ingest boundary that
+/// calls [`Entry::verify`] rejects unsigned entries.
+///
+/// [`RequireSigned`]: VerificationPolicy::RequireSigned
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationPolicy {
+    /// Reject any entry that is not carrying a valid signature, including legacy
+    /// `v < SIGNED_ENTRY_VERSION` entries that never had one. This is the policy
+    /// tixim enforces at every remote-ingest boundary so a peer cannot forge
+    /// authorship by downgrading an entry's version and dropping its signature.
+    RequireSigned,
+    /// Accept legacy `v < SIGNED_ENTRY_VERSION` entries without a signature.
+    /// Signed entries (`v >= SIGNED_ENTRY_VERSION`) are still fully verified.
+    /// Provided for upstream compatibility with pre-signing databases.
+    AllowLegacyUnsigned,
+}
+
+impl Default for VerificationPolicy {
+    // Not `#[derive(Default)]`: the default variant is chosen by `cfg`, which a
+    // derive cannot express (clippy sees only the active feature and thinks it
+    // is derivable).
+    #[allow(clippy::derivable_impls)]
+    fn default() -> Self {
+        #[cfg(feature = "entry-signing")]
+        {
+            VerificationPolicy::RequireSigned
+        }
+        #[cfg(not(feature = "entry-signing"))]
+        {
+            VerificationPolicy::AllowLegacyUnsigned
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct EntrySigningBytes<'a> {
     id: &'a str,
@@ -243,9 +284,30 @@ impl Entry {
         Ok(())
     }
 
+    /// Verifies the entry under the default [`VerificationPolicy`] (which the
+    /// `entry-signing` feature promotes to [`VerificationPolicy::RequireSigned`]).
+    ///
+    /// All ingest boundaries call this so a single feature switch governs
+    /// whether legacy unsigned entries are tolerated.
     pub fn verify(&self) -> Result<(), EntryVerifyError> {
+        self.verify_with_policy(VerificationPolicy::default())
+    }
+
+    /// Verifies the entry under an explicit [`VerificationPolicy`].
+    ///
+    /// Under [`RequireSigned`], a `v < SIGNED_ENTRY_VERSION` entry is rejected
+    /// with [`EntryVerifyError::MissingSignature`] rather than accepted, closing
+    /// the version-downgrade forgery path. Signed entries are always fully
+    /// checked (identity present, signature valid over [`Entry::signing_bytes`]
+    /// against the claimed identity's public key) regardless of policy.
+    ///
+    /// [`RequireSigned`]: VerificationPolicy::RequireSigned
+    pub fn verify_with_policy(&self, policy: VerificationPolicy) -> Result<(), EntryVerifyError> {
         if self.v < SIGNED_ENTRY_VERSION {
-            return Ok(());
+            return match policy {
+                VerificationPolicy::AllowLegacyUnsigned => Ok(()),
+                VerificationPolicy::RequireSigned => Err(EntryVerifyError::MissingSignature),
+            };
         }
         let identity = self
             .identity

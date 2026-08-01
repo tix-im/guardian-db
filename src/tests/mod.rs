@@ -24,3 +24,5 @@ pub mod manifest_test;
 pub mod networking_metrics_test;
 pub mod optimized_cache_test;
 pub mod serializer_test;
+#[cfg(feature = "messaging")]
+pub mod sync_ancestor_fetch;
