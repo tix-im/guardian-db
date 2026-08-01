@@ -6,7 +6,11 @@ use crate::events::{EmitterInterface, EventEmitter};
 use crate::guardian::error::{GuardianError, Result};
 use crate::log::access_control::{CanAppendAdditionalContext, LogEntry};
 use crate::log::identity_provider::{GuardianDBIdentityProvider, IdentityProvider};
-use crate::log::{Log, LogOptions, entry::Entry, identity::Identity};
+use crate::log::{
+    Log, LogOptions,
+    entry::Entry,
+    identity::{Identity, Signatures},
+};
 use crate::p2p::network::client::IrohClient;
 use crate::stores::events::{
     EventLoad, EventLoadProgress, EventReady, EventReplicate, EventReplicateProgress,
@@ -348,6 +352,7 @@ pub struct BaseStore {
     // --- Internal State ---
     cache: Arc<dyn Datastore>,
     log_and_index: LogAndIndex,
+    append_lock: Arc<tokio::sync::Mutex<()>>,
 
     // --- Replication Components ---
     pubsub: Arc<dyn PubSub<Error = GuardianError> + Send + Sync>,
@@ -1150,7 +1155,7 @@ impl BaseStore {
     #[instrument(level = "debug", skip(client, identity, address, options))]
     pub async fn new(
         client: Arc<IrohClient>,
-        identity: Arc<Identity>,
+        mut identity: Arc<Identity>,
         address: Arc<dyn Address + Send + Sync>,
         options: Option<NewStoreOptions>,
     ) -> Result<Arc<Self>> {
@@ -1201,10 +1206,19 @@ impl BaseStore {
             }
         };
 
-        // Create an IdentityProvider based on the store's identity.
-        let identity_provider = opts.identity_provider.take().unwrap_or_else(|| {
-            Arc::new(GuardianDBIdentityProvider::new()) as Arc<dyn IdentityProvider>
-        });
+        let identity_provider: Arc<dyn IdentityProvider> = match opts.identity_provider.take() {
+            Some(provider) => provider,
+            None => {
+                let provider = GuardianDBIdentityProvider::new();
+                let pub_sig = hex::encode(provider.identity_signature(identity.id()));
+                identity = Arc::new(Identity::new(
+                    identity.id(),
+                    &provider.identity_public_key_hex(),
+                    Signatures::new(identity.signatures().id(), &pub_sig),
+                ));
+                Arc::new(provider)
+            }
+        };
 
         // --- 2. Creating the Components ---
         let id = address.to_string().to_string();
@@ -1340,6 +1354,7 @@ impl BaseStore {
             identity_provider,
             cache,
             log_and_index,
+            append_lock: Arc::new(tokio::sync::Mutex::new(())),
             pubsub: opts
                 .pubsub
                 .clone()
@@ -1806,6 +1821,8 @@ impl BaseStore {
         let data = op
             .marshal()
             .map_err(|e| GuardianError::Store(format!("Unable to marshal operation: {}", e)))?;
+
+        let _append_guard = self.append_lock.lock().await;
 
         // Use base64 to preserve binary data when storing as a string.
         let mut new_entry = self.log_and_index.with_oplog_mut(|oplog| {

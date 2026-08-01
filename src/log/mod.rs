@@ -266,6 +266,33 @@ impl Log {
         &self.entries[&eh]
     }
 
+    pub fn append_signed(
+        &mut self,
+        data: &str,
+        n_ptr: Option<usize>,
+        signer: &ed25519_dalek::SigningKey,
+    ) -> std::result::Result<&Entry, EntryVerifyError> {
+        let mut entry = self.prepare_append(data.as_bytes(), n_ptr);
+        entry.sign_with(signer)?;
+
+        let client_clone = self.client.clone();
+        let entry_clone = entry.clone();
+        let hash_result = std::thread::spawn(move || {
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(async move { Entry::hash_entry(&client_clone, &entry_clone).await })
+        })
+        .join()
+        .unwrap()
+        .map_err(|err| EntryVerifyError::Serialization(err.to_string()))?;
+
+        entry.set_hash(&hash_result);
+        let eh = *entry.hash();
+        self.commit_prepared_entry(entry)?;
+
+        Ok(&self.entries[&eh])
+    }
+
     pub fn prepare_append(&mut self, data: &[u8], n_ptr: Option<usize>) -> Entry {
         let mut t_new = self.clock.time();
         for h in &self.heads {
