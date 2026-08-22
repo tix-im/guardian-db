@@ -743,6 +743,84 @@ pub trait KeyValueStore: Store {
     async fn share_ticket(&self) -> Result<String, Self::Error>;
 }
 
+/// Change notification emitted by a [`VectorStore`] when a record is written,
+/// deleted, or updated (locally or absorbed from a remote peer via live sync).
+#[derive(Clone, Debug)]
+pub struct VectorStoreDelta {
+    /// The record id (store key) that changed.
+    pub key: String,
+    /// `true` when the record was removed, `false` when it was inserted/updated.
+    pub deleted: bool,
+}
+
+/// A store that behaves like a distributed key-value database whose values are
+/// opaque vector records. It mirrors the [`KeyValueStore`] surface (records are
+/// stored as raw `Vec<u8>`; the application layer encodes/decodes vector
+/// payloads) and additionally exposes a change-notification stream via
+/// [`VectorStore::subscribe`].
+///
+/// All operations are replicated automatically across the network (iroh-docs
+/// Willow reconciliation) and maintain eventual consistency among peers.
+#[async_trait::async_trait]
+pub trait VectorStore: Store {
+    /// Returns all of the store's records in a map (values decoded).
+    fn all(&self) -> std::collections::HashMap<String, Vec<u8>>;
+
+    /// Stores (or overwrites) the record for `key`.
+    async fn put(&self, key: &str, value: Vec<u8>) -> Result<Operation, Self::Error>;
+
+    /// Removes the record for `key`.
+    async fn delete(&self, key: &str) -> Result<Operation, Self::Error>;
+
+    /// Returns the decoded record for `key`, or `None` if it does not exist.
+    async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, Self::Error>;
+
+    /// Returns every record id, without decoding any value.
+    fn keys(&self) -> Vec<String>;
+
+    /// Returns a receiver over the store's change-notification stream. Each
+    /// local put/delete and each id changed by a remote live-sync refresh emits
+    /// a [`VectorStoreDelta`].
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<VectorStoreDelta>;
+}
+
+/// A store that behaves like a distributed, append-only labelled property
+/// graph: nodes and edges are content-addressed records keyed `node:<id>` /
+/// `edge:<id>` and replicated as signed oplog entries, like
+/// [`EventLogStore`], rather than through iroh-docs Willow reconciliation.
+/// This trait only ever sees opaque payload bytes; the application layer
+/// encodes/decodes node and edge records.
+#[async_trait::async_trait]
+pub trait GraphStore: Store {
+    /// Appends a `PUT_NODE` operation for `id`, storing `value` as the node's
+    /// current payload.
+    async fn put_node(&self, id: &str, value: Vec<u8>) -> Result<Operation, Self::Error>;
+
+    /// Appends a `DEL_NODE` tombstone operation for `id`.
+    async fn delete_node(&self, id: &str) -> Result<Operation, Self::Error>;
+
+    /// Returns the materialized payload for node `id`, or `None` if it does
+    /// not exist or has been tombstoned.
+    async fn get_node(&self, id: &str) -> Result<Option<Vec<u8>>, Self::Error>;
+
+    /// Returns every live node in the materialized index, keyed by id.
+    fn all_nodes(&self) -> std::collections::HashMap<String, Vec<u8>>;
+
+    /// Appends a `PUT_EDGE` operation for `id`, storing `value` as the edge's
+    /// current payload.
+    async fn put_edge(&self, id: &str, value: Vec<u8>) -> Result<Operation, Self::Error>;
+
+    /// Appends a `DEL_EDGE` tombstone operation for `id`.
+    async fn delete_edge(&self, id: &str) -> Result<Operation, Self::Error>;
+
+    /// Returns the materialized payload for edge `id`, or `None` if it does
+    /// not exist or has been tombstoned.
+    async fn get_edge(&self, id: &str) -> Result<Option<Vec<u8>>, Self::Error>;
+
+    /// Returns every live edge in the materialized index, keyed by id.
+    fn all_edges(&self) -> std::collections::HashMap<String, Vec<u8>>;
+}
+
 /// A simple struct for passing options to a DocumentStore's `get` method.
 #[derive(Default, Debug, Clone, Copy)]
 pub struct DocumentStoreGetOptions {
@@ -1100,6 +1178,19 @@ pub trait StoreIndex: Send + Sync {
     fn supports_entry_queries(&self) -> bool {
         // ***Default implementation returns false.
         false
+    }
+
+    /// Returns every id/value pair the index materializes under `prefix`
+    /// (e.g. `GraphIndex` splitting `node:`/`edge:` keyspaces), with the
+    /// prefix stripped from each returned id.
+    ///
+    /// `None` when the index does not partition its keyspace by prefix.
+    fn entries_with_prefix(
+        &self,
+        _prefix: &str,
+    ) -> Option<std::collections::HashMap<String, Vec<u8>>> {
+        // ***Default implementation returns None.
+        None
     }
 }
 

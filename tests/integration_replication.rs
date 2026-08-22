@@ -705,6 +705,223 @@ async fn test_keyvalue_replication() {
 }
 
 #[tokio::test]
+async fn test_graph_replication() {
+    init_test_logging();
+
+    let node1 = TestNode::new("graph_node1")
+        .await
+        .expect("Failed to create node1");
+    let node2 = TestNode::new("graph_node2")
+        .await
+        .expect("Failed to create node2");
+
+    let peer1_id = node1.iroh.node_id();
+    let peer2_id = node2.iroh.node_id();
+
+    // Establish the gossip connection before creating the stores.
+    connect_nodes(&node1, &node2)
+        .await
+        .expect("Failed to connect nodes");
+    tracing::info!("✓ Gossip connection established");
+
+    let graph1 = node1
+        .db
+        .graph("shared-graph", None)
+        .await
+        .expect("Failed to create graph1");
+    let graph2 = node2
+        .db
+        .graph("shared-graph", None)
+        .await
+        .expect("Failed to create graph2");
+
+    wait_for_propagation().await;
+
+    // node1 writes a node and an edge (opaque bytes, like the other stores).
+    graph1
+        .put_node("alice", b"{\"labels\":[\"Person\"]}".to_vec())
+        .await
+        .expect("Failed to put node alice");
+    graph1
+        .put_node("bob", b"{\"labels\":[\"Person\"]}".to_vec())
+        .await
+        .expect("Failed to put node bob");
+    graph1
+        .put_edge("alice-knows-bob", b"{\"type\":\"KNOWS\"}".to_vec())
+        .await
+        .expect("Failed to put edge alice-knows-bob");
+
+    tracing::info!("Node1 added 2 nodes and 1 edge");
+
+    // GraphStore replicates via signed-oplog exchange_heads, like EventLogStore/KeyValueStore.
+    node1
+        .db
+        .connect_to_peer(peer2_id)
+        .await
+        .expect("Failed to connect node1 to node2");
+    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+    node2
+        .db
+        .connect_to_peer(peer1_id)
+        .await
+        .expect("Failed to connect node2 to node1");
+
+    wait_for_propagation().await;
+
+    // node2 deletes bob, converging both replicas to the same node/edge sets.
+    graph2
+        .delete_node("bob")
+        .await
+        .expect("Failed to delete node bob");
+
+    node2
+        .db
+        .connect_to_peer(peer1_id)
+        .await
+        .expect("Failed to connect node2 to node1 (round 2)");
+    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+    node1
+        .db
+        .connect_to_peer(peer2_id)
+        .await
+        .expect("Failed to connect node1 to node2 (round 2)");
+
+    wait_for_propagation().await;
+
+    let nodes1 = graph1.all_nodes();
+    let nodes2 = graph2.all_nodes();
+    let edges1 = graph1.all_edges();
+    let edges2 = graph2.all_edges();
+
+    tracing::info!(
+        "Node1 has {} nodes / {} edges, Node2 has {} nodes / {} edges",
+        nodes1.len(),
+        edges1.len(),
+        nodes2.len(),
+        edges2.len()
+    );
+
+    assert!(nodes1.contains_key("alice"), "Node1 should keep alice");
+    assert!(nodes2.contains_key("alice"), "Node2 should replicate alice");
+    assert!(
+        !nodes1.contains_key("bob"),
+        "Node1 should converge on bob's deletion"
+    );
+    assert!(
+        !nodes2.contains_key("bob"),
+        "Node2 should have deleted bob locally"
+    );
+    assert!(
+        edges1.contains_key("alice-knows-bob"),
+        "Node1 should keep the edge"
+    );
+    assert!(
+        edges2.contains_key("alice-knows-bob"),
+        "Node2 should replicate the edge"
+    );
+
+    tracing::info!("✓ Graph replication validated with node/edge convergence");
+}
+
+#[tokio::test]
+async fn test_vector_replication() {
+    init_test_logging();
+
+    let node1 = TestNode::new("vec_node1")
+        .await
+        .expect("Failed to create node1");
+    let node2 = TestNode::new("vec_node2")
+        .await
+        .expect("Failed to create node2");
+
+    let peer1_id = node1.iroh.node_id();
+    let peer2_id = node2.iroh.node_id();
+
+    // Establish the gossip connection before creating the stores.
+    connect_nodes(&node1, &node2)
+        .await
+        .expect("Failed to connect nodes");
+    tracing::info!("✓ Gossip connection established");
+
+    let vec1 = node1
+        .db
+        .vector("shared-vec", None)
+        .await
+        .expect("Failed to create vec1");
+
+    // node2 opens the same store and obtains the DocTicket automatically from node1
+    // (gated by the AccessController), joining the same iroh-docs namespace.
+    let vec2 = node2
+        .db
+        .vector("shared-vec", None)
+        .await
+        .expect("Failed to create vec2");
+
+    // Subscribe on node2 BEFORE any writes so the live-sync refresh deltas are observed.
+    let mut deltas2 = vec2.subscribe();
+
+    wait_for_propagation().await;
+
+    // node1 writes a couple of opaque vector records (bytes are opaque to the fork).
+    vec1.put("vec-a", b"record-a".to_vec())
+        .await
+        .expect("Failed to put vec-a");
+    vec1.put("vec-b", b"record-b".to_vec())
+        .await
+        .expect("Failed to put vec-b");
+
+    tracing::info!("Node1 added 2 vector records");
+
+    // Complete the mesh (same ordering as the KV replication test).
+    node1
+        .db
+        .connect_to_peer(peer2_id)
+        .await
+        .expect("Failed to connect node1 to node2");
+    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+    node2
+        .db
+        .connect_to_peer(peer1_id)
+        .await
+        .expect("Failed to connect node2 to node1");
+
+    wait_for_propagation().await;
+
+    // node2 must now see node1's records via automatic Willow sync.
+    let data2 = vec2.all();
+    tracing::info!("Node2 has {} vector records", data2.len());
+
+    assert!(
+        data2.contains_key("vec-a"),
+        "Node2 should have vec-a from node1"
+    );
+    assert!(
+        data2.contains_key("vec-b"),
+        "Node2 should have vec-b from node1"
+    );
+    assert_eq!(
+        data2.get("vec-a").map(|v| v.as_slice()),
+        Some(b"record-a".as_slice()),
+        "Node2's vec-a value should match node1"
+    );
+
+    // The node2 subscriber must have observed at least one delta for a replicated id.
+    let mut observed = std::collections::HashSet::new();
+    while let Ok(delta) = deltas2.try_recv() {
+        if !delta.deleted {
+            observed.insert(delta.key);
+        }
+    }
+    assert!(
+        observed.contains("vec-a") || observed.contains("vec-b"),
+        "Node2 subscriber should have observed a delta for a replicated id, saw: {:?}",
+        observed
+    );
+
+    tracing::info!("✓ Vector replication validated with delta notification");
+}
+
+#[tokio::test]
 async fn test_document_store_replication() {
     init_test_logging();
 
