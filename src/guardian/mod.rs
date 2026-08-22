@@ -3,8 +3,8 @@ use crate::guardian::error::{GuardianError, Result};
 use crate::p2p::network::client::IrohClient;
 use crate::traits::{
     AsyncDocumentFilter, BaseGuardianDB as BaseGuardianDBTrait, CreateDBOptions, Document,
-    DocumentStore, EventLogStore, GuardianDBKVStoreProvider, KeyValueStore, ProgressCallback,
-    Store,
+    DocumentStore, EventLogStore, GraphStore, GuardianDBKVStoreProvider, KeyValueStore,
+    ProgressCallback, Store, VectorStore, VectorStoreDelta,
 };
 use parking_lot::RwLock;
 #[cfg(feature = "odm")]
@@ -180,6 +180,45 @@ impl GuardianDB {
         }
     }
 
+    /// Creates a GraphStore.
+    pub async fn graph(
+        &self,
+        address: &str,
+        options: Option<CreateDBOptions>,
+    ) -> Result<Arc<dyn GraphStore<Error = GuardianError>>> {
+        let mut opts = options.unwrap_or_default();
+        opts.create = Some(true);
+        opts.store_type = Some("graph".to_string());
+
+        // Pass the GuardianDB's event_bus into the options.
+        if opts.event_bus.is_none() {
+            opts.event_bus = Some((*self.base.event_bus()).clone());
+        }
+
+        tracing::debug!(address = address, "GuardianDB::graph - Creating GraphStore");
+
+        // Use create() directly for simple names (without a valid hash).
+        // If it already exists, open it via the full address to preserve history.
+        let store = match self.base.create(address, "graph", Some(opts.clone())).await {
+            Ok(store) => store,
+            Err(GuardianError::DatabaseAlreadyExists(existing_addr)) => {
+                tracing::debug!(address = address, full_addr = %existing_addr, "GraphStore already exists, opening existing one");
+                self.base.open(&existing_addr, opts).await?
+            }
+            Err(e) => return Err(e),
+        };
+
+        // Check that the returned store is of the correct type.
+        if store.store_type() == "graph" {
+            Ok(Arc::new(GraphStoreWrapper::new(store)))
+        } else {
+            Err(GuardianError::Store(format!(
+                "Incorrect store type. Expected: graph, found: {}",
+                store.store_type()
+            )))
+        }
+    }
+
     /// Creates a KeyValueStore.
     pub async fn key_value(
         &self,
@@ -216,6 +255,46 @@ impl GuardianDB {
         } else {
             Err(GuardianError::Store(format!(
                 "Incorrect store type. Expected: keyvalue, found: {}",
+                store.store_type()
+            )))
+        }
+    }
+
+    /// Creates a VectorStore.
+    pub async fn vector(
+        &self,
+        address: &str,
+        options: Option<CreateDBOptions>,
+    ) -> Result<Arc<dyn VectorStore<Error = GuardianError>>> {
+        let mut opts = options.unwrap_or_default();
+        opts.create = Some(true);
+        opts.store_type = Some("vector".to_string());
+
+        // Pass the GuardianDB's event_bus into the options.
+        if opts.event_bus.is_none() {
+            opts.event_bus = Some((*self.base.event_bus()).clone());
+        }
+
+        // Use create() directly for simple names.
+        // If it already exists, open it via the full address to preserve the data.
+        let store = match self
+            .base
+            .create(address, "vector", Some(opts.clone()))
+            .await
+        {
+            Ok(store) => store,
+            Err(GuardianError::DatabaseAlreadyExists(existing_addr)) => {
+                tracing::debug!(address = address, full_addr = %existing_addr, "VectorStore already exists, opening existing one");
+                self.base.open(&existing_addr, opts).await?
+            }
+            Err(e) => return Err(e),
+        };
+
+        if store.store_type() == "vector" {
+            Ok(Arc::new(VectorStoreWrapper::new(store)))
+        } else {
+            Err(GuardianError::Store(format!(
+                "Incorrect store type. Expected: vector, found: {}",
                 store.store_type()
             )))
         }
@@ -726,6 +805,227 @@ impl EventLogStore for EventLogStoreWrapper {
     }
 }
 
+/// Wrapper that adapts a generic Store to GraphStore.
+pub struct GraphStoreWrapper {
+    store: Arc<dyn Store<Error = GuardianError> + Send + Sync>,
+}
+
+impl GraphStoreWrapper {
+    fn new(store: Arc<dyn Store<Error = GuardianError> + Send + Sync>) -> Self {
+        Self { store }
+    }
+
+    /// Returns a reference to the inner store.
+    pub fn inner_store(&self) -> &Arc<dyn Store<Error = GuardianError> + Send + Sync> {
+        &self.store
+    }
+
+    /// Tries to access the underlying BaseStore via downcast.
+    ///
+    /// This method is useful for advanced operations such as manual peer sync.
+    /// Returns `None` if the inner store is not of the expected type.
+    pub fn try_get_basestore(&self) -> Option<&crate::stores::base_store::BaseStore> {
+        if let Some(graph_store) = self
+            .store
+            .as_any()
+            .downcast_ref::<crate::stores::graph_store::GuardianDBGraphStore>()
+        {
+            return Some(graph_store.basestore());
+        }
+        None
+    }
+
+    /// Connects to and synchronizes with a specific peer.
+    pub async fn connect_to_peer(&self, peer_id: iroh::EndpointId) -> Result<()> {
+        if let Some(base_store) = self.try_get_basestore() {
+            base_store.exchange_heads(peer_id).await
+        } else {
+            Err(GuardianError::Store(
+                "Could not access BaseStore for synchronization".to_string(),
+            ))
+        }
+    }
+
+    async fn commit(
+        &self,
+        op: crate::stores::operation::Operation,
+    ) -> Result<crate::stores::operation::Operation> {
+        let entry = self.add_operation(op, None).await?;
+        crate::stores::operation::parse_operation(entry)
+            .map_err(|e| GuardianError::Store(format!("Failed to parse newly created entry: {}", e)))
+    }
+
+    fn get_by_key(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self.store.index().get_bytes(key).unwrap_or(None))
+    }
+}
+
+#[async_trait::async_trait]
+impl Store for GraphStoreWrapper {
+    type Error = GuardianError;
+
+    #[allow(deprecated)]
+    fn events(&self) -> &dyn crate::events::EmitterInterface {
+        self.store.events()
+    }
+
+    async fn close(&self) -> std::result::Result<(), Self::Error> {
+        self.store.close().await
+    }
+
+    fn address(&self) -> &dyn crate::address::Address {
+        self.store.address()
+    }
+
+    fn index(&self) -> Box<dyn crate::traits::StoreIndex<Error = GuardianError> + Send + Sync> {
+        self.store.index()
+    }
+
+    fn store_type(&self) -> &str {
+        self.store.store_type()
+    }
+
+    fn cache(&self) -> Arc<dyn crate::data_store::Datastore> {
+        self.store.cache()
+    }
+
+    async fn drop(&self) -> std::result::Result<(), Self::Error> {
+        Ok(())
+    }
+
+    async fn load(&self, amount: usize) -> std::result::Result<(), Self::Error> {
+        self.store.load(amount).await
+    }
+
+    async fn sync(
+        &self,
+        heads: Vec<crate::log::entry::Entry>,
+    ) -> std::result::Result<(), Self::Error> {
+        self.store.sync(heads).await
+    }
+
+    async fn load_more_from(&self, _amount: u64, entries: Vec<crate::log::entry::Entry>) {
+        self.store.load_more_from(_amount, entries).await
+    }
+
+    async fn load_from_snapshot(&self) -> std::result::Result<(), Self::Error> {
+        self.store.load_from_snapshot().await
+    }
+
+    fn op_log(&self) -> Arc<RwLock<crate::log::Log>> {
+        self.store.op_log()
+    }
+
+    fn client(&self) -> Arc<IrohClient> {
+        unimplemented!("Adaptation between iroh client types pending")
+    }
+
+    fn db_name(&self) -> &str {
+        self.store.db_name()
+    }
+
+    fn identity(&self) -> &crate::log::identity::Identity {
+        self.store.identity()
+    }
+
+    fn access_controller(&self) -> &dyn crate::access_control::traits::AccessController {
+        self.store.access_controller()
+    }
+
+    async fn add_operation(
+        &self,
+        op: crate::stores::operation::Operation,
+        on_progress_callback: Option<ProgressCallback>,
+    ) -> std::result::Result<crate::log::entry::Entry, Self::Error> {
+        self.store.add_operation(op, on_progress_callback).await
+    }
+
+    fn span(&self) -> Arc<tracing::Span> {
+        self.store.span()
+    }
+
+    fn tracer(&self) -> Arc<crate::traits::TracerWrapper> {
+        self.store.tracer()
+    }
+
+    fn event_bus(&self) -> Arc<crate::events::EventBus> {
+        self.store.event_bus()
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[async_trait::async_trait]
+impl GraphStore for GraphStoreWrapper {
+    async fn put_node(
+        &self,
+        id: &str,
+        value: Vec<u8>,
+    ) -> std::result::Result<crate::stores::operation::Operation, Self::Error> {
+        let op = crate::stores::operation::Operation::new(
+            Some(format!("node:{id}")),
+            "PUT_NODE".to_string(),
+            Some(value),
+        );
+        self.commit(op).await
+    }
+
+    async fn delete_node(
+        &self,
+        id: &str,
+    ) -> std::result::Result<crate::stores::operation::Operation, Self::Error> {
+        let op = crate::stores::operation::Operation::new(
+            Some(format!("node:{id}")),
+            "DEL_NODE".to_string(),
+            None,
+        );
+        self.commit(op).await
+    }
+
+    async fn get_node(&self, id: &str) -> std::result::Result<Option<Vec<u8>>, Self::Error> {
+        self.get_by_key(&format!("node:{id}"))
+    }
+
+    fn all_nodes(&self) -> std::collections::HashMap<String, Vec<u8>> {
+        self.store.index().entries_with_prefix("node:").unwrap_or_default()
+    }
+
+    async fn put_edge(
+        &self,
+        id: &str,
+        value: Vec<u8>,
+    ) -> std::result::Result<crate::stores::operation::Operation, Self::Error> {
+        let op = crate::stores::operation::Operation::new(
+            Some(format!("edge:{id}")),
+            "PUT_EDGE".to_string(),
+            Some(value),
+        );
+        self.commit(op).await
+    }
+
+    async fn delete_edge(
+        &self,
+        id: &str,
+    ) -> std::result::Result<crate::stores::operation::Operation, Self::Error> {
+        let op = crate::stores::operation::Operation::new(
+            Some(format!("edge:{id}")),
+            "DEL_EDGE".to_string(),
+            None,
+        );
+        self.commit(op).await
+    }
+
+    async fn get_edge(&self, id: &str) -> std::result::Result<Option<Vec<u8>>, Self::Error> {
+        self.get_by_key(&format!("edge:{id}"))
+    }
+
+    fn all_edges(&self) -> std::collections::HashMap<String, Vec<u8>> {
+        self.store.index().entries_with_prefix("edge:").unwrap_or_default()
+    }
+}
+
 /// Wrapper that adapts a generic Store to KeyValueStore.
 struct KeyValueStoreWrapper {
     store: Arc<dyn Store<Error = GuardianError> + Send + Sync>,
@@ -1040,6 +1340,183 @@ impl KeyValueStore for KeyValueStoreWrapper {
             })?
             .share_ticket()
             .await
+    }
+}
+
+/// Wrapper that adapts a generic Store to VectorStore.
+struct VectorStoreWrapper {
+    store: Arc<dyn Store<Error = GuardianError> + Send + Sync>,
+}
+
+impl VectorStoreWrapper {
+    /// The concrete vector store behind the wrapper, when there is one. Reads,
+    /// writes, and the change stream must go through this so the payload codec is
+    /// applied consistently — see [`KeyValueStoreWrapper::kv`].
+    fn vs(&self) -> Option<&crate::stores::vector_store::GuardianDBVectorStore> {
+        self.store
+            .as_any()
+            .downcast_ref::<crate::stores::vector_store::GuardianDBVectorStore>()
+    }
+
+    fn new(store: Arc<dyn Store<Error = GuardianError> + Send + Sync>) -> Self {
+        Self { store }
+    }
+}
+
+#[async_trait::async_trait]
+impl Store for VectorStoreWrapper {
+    type Error = GuardianError;
+
+    #[allow(deprecated)]
+    fn events(&self) -> &dyn crate::events::EmitterInterface {
+        self.store.events()
+    }
+
+    async fn close(&self) -> std::result::Result<(), Self::Error> {
+        self.store.close().await
+    }
+
+    fn address(&self) -> &dyn crate::address::Address {
+        self.store.address()
+    }
+
+    fn index(&self) -> Box<dyn crate::traits::StoreIndex<Error = GuardianError> + Send + Sync> {
+        self.store.index()
+    }
+
+    fn store_type(&self) -> &str {
+        self.store.store_type()
+    }
+
+    fn cache(&self) -> Arc<dyn crate::data_store::Datastore> {
+        self.store.cache()
+    }
+
+    async fn drop(&self) -> std::result::Result<(), Self::Error> {
+        Ok(())
+    }
+
+    async fn load(&self, amount: usize) -> std::result::Result<(), Self::Error> {
+        self.store.load(amount).await
+    }
+
+    async fn sync(
+        &self,
+        heads: Vec<crate::log::entry::Entry>,
+    ) -> std::result::Result<(), Self::Error> {
+        self.store.sync(heads).await
+    }
+
+    async fn load_more_from(&self, _amount: u64, entries: Vec<crate::log::entry::Entry>) {
+        self.store.load_more_from(_amount, entries).await
+    }
+
+    async fn load_from_snapshot(&self) -> std::result::Result<(), Self::Error> {
+        self.store.load_from_snapshot().await
+    }
+
+    fn op_log(&self) -> Arc<RwLock<crate::log::Log>> {
+        self.store.op_log()
+    }
+
+    fn client(&self) -> Arc<IrohClient> {
+        self.store.client()
+    }
+
+    fn db_name(&self) -> &str {
+        self.store.db_name()
+    }
+
+    fn identity(&self) -> &crate::log::identity::Identity {
+        self.store.identity()
+    }
+
+    fn access_controller(&self) -> &dyn crate::access_control::traits::AccessController {
+        self.store.access_controller()
+    }
+
+    async fn add_operation(
+        &self,
+        op: crate::stores::operation::Operation,
+        on_progress_callback: Option<ProgressCallback>,
+    ) -> std::result::Result<crate::log::entry::Entry, Self::Error> {
+        self.store.add_operation(op, on_progress_callback).await
+    }
+
+    fn span(&self) -> Arc<tracing::Span> {
+        self.store.span()
+    }
+
+    fn tracer(&self) -> Arc<crate::traits::TracerWrapper> {
+        self.store.tracer()
+    }
+
+    fn event_bus(&self) -> Arc<crate::events::EventBus> {
+        self.store.event_bus()
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[async_trait::async_trait]
+impl VectorStore for VectorStoreWrapper {
+    fn all(&self) -> std::collections::HashMap<String, Vec<u8>> {
+        if let Some(vs) = self.vs() {
+            return vs.all();
+        }
+        std::collections::HashMap::new()
+    }
+
+    async fn put(
+        &self,
+        key: &str,
+        value: Vec<u8>,
+    ) -> std::result::Result<crate::stores::operation::Operation, Self::Error> {
+        if let Some(vs) = self.vs() {
+            return vs.put_impl(key, value).await;
+        }
+        Err(GuardianError::Store(
+            "put: underlying store is not a GuardianDBVectorStore".to_string(),
+        ))
+    }
+
+    async fn delete(
+        &self,
+        key: &str,
+    ) -> std::result::Result<crate::stores::operation::Operation, Self::Error> {
+        if let Some(vs) = self.vs() {
+            return vs.delete_impl(key).await;
+        }
+        Err(GuardianError::Store(
+            "delete: underlying store is not a GuardianDBVectorStore".to_string(),
+        ))
+    }
+
+    async fn get(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, Self::Error> {
+        if let Some(vs) = self.vs() {
+            return vs.get_impl(key).await;
+        }
+        Ok(None)
+    }
+
+    fn keys(&self) -> Vec<String> {
+        if let Some(vs) = self.vs() {
+            return crate::stores::vector_store::GuardianDBVectorStore::keys(vs);
+        }
+        self.store.index().keys().unwrap_or_default()
+    }
+
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<VectorStoreDelta> {
+        if let Some(vs) = self.vs() {
+            return vs.subscribe();
+        }
+        // No concrete vector store to observe: hand back a receiver whose sender is
+        // dropped, so recv() reports Closed rather than blocking forever.
+        let (tx, rx) = tokio::sync::broadcast::channel(1);
+        drop(tx);
+        rx
     }
 }
 
