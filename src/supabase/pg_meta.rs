@@ -256,10 +256,14 @@ fn column_json(t: &Table, ordinal: usize, c: &crate::relational::catalog::Column
         "ordinal_position": ordinal + 1,
         "data_type": c.ty.name(),
         "format": c.ty.udt_name(),
-        "default_value": c.default.clone().map(Json::String).unwrap_or(Json::Null),
+        "default_value": if c.generated.is_some() {
+            Json::Null
+        } else {
+            c.default.clone().map(Json::String).unwrap_or(Json::Null)
+        },
         "is_identity": c.identity_sequence.is_some(),
         "identity_generation": Json::Null,
-        "is_generated": false,
+        "is_generated": c.generated.is_some(),
         "is_nullable": c.nullable,
         "is_updatable": true,
         "is_unique": is_unique,

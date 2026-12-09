@@ -1373,7 +1373,6 @@ async fn serializable_isolation() {
 }
 
 #[tokio::test]
-#[ignore = "Generated/computed columns (GENERATED ALWAYS AS) are not implemented"]
 async fn generated_columns() {
     let mut s = session().await;
     ok(

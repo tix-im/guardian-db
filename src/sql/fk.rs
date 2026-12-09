@@ -784,6 +784,9 @@ impl Exec {
         queue: &mut VecDeque<RiWork>,
     ) -> Result<()> {
         let table = self.fk_loaded(child_q)?.meta.clone();
+        // Generated columns follow the rewritten FK columns (computed before
+        // the fixpoint comparison and constraint checks).
+        let new = self.compute_generated(&table, new)?;
         // Fixpoint guard: an action that changes nothing produces no write and
         // no further work (this is what terminates ON UPDATE CASCADE chains).
         let all_cols: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();

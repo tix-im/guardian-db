@@ -120,6 +120,9 @@ impl<S: RelationalStorage> Database<S> {
         for (col, val) in updates {
             obj.insert(col.clone(), val.clone());
         }
+        // STORED generated columns of the owning table follow the patched
+        // inputs (the patch never writes a generated column itself).
+        let mut obj = self.recompute_generated_in_doc(collection, obj).await?;
         let v = obj
             .get(crate::sql::store::F_VERSION)
             .and_then(Json::as_i64)
@@ -129,6 +132,52 @@ impl<S: RelationalStorage> Database<S> {
         self.storage
             .put(collection, row_id, &Json::Object(obj))
             .await
+    }
+
+    /// Recompute the STORED generated columns of a raw row document written
+    /// outside a statement ([`Database::patch_row`]). Documents of tables
+    /// without generated columns are returned unchanged.
+    async fn recompute_generated_in_doc(
+        &self,
+        collection: &str,
+        mut obj: serde_json::Map<String, Json>,
+    ) -> Result<serde_json::Map<String, Json>> {
+        let catalog = self.catalog_snapshot().await?;
+        let Some(table) = catalog
+            .tables()
+            .find(|t| t.storage_collection == collection)
+            .cloned()
+        else {
+            return Ok(obj);
+        };
+        if table.columns.iter().all(|c| c.generated.is_none()) {
+            return Ok(obj);
+        }
+        let Some((_id, values, _version)) =
+            crate::sql::store::decode_row_owned(&table, Json::Object(obj.clone()))?
+        else {
+            return Ok(obj);
+        };
+        let exec = Exec::new(
+            catalog,
+            HashMap::new(),
+            Vec::new(),
+            chrono::Utc::now(),
+            self.name.clone(),
+            "guardian".into(),
+            self.locks.clone(),
+            0,
+        );
+        let values = exec.compute_generated(&table, values)?;
+        for c in &table.columns {
+            if c.generated.is_some() {
+                let v = values
+                    .get(&c.name)
+                    .map_or(Json::Null, crate::relational::SqlValue::encode_json);
+                obj.insert(c.name.clone(), v);
+            }
+        }
+        Ok(obj)
     }
 
     /// Invalidate the entire decoded-table cache. Called when a catalog

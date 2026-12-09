@@ -28,6 +28,7 @@ pub mod ext;
 mod fk;
 mod fts;
 mod funcs;
+mod generated;
 pub mod lock;
 mod names;
 mod result;

@@ -150,6 +150,7 @@ fn columns(catalog: &Catalog) -> RowSet {
         ("is_generated", SqlType::Text),
         ("collation_name", SqlType::Text),
         ("is_updatable", SqlType::Text),
+        ("generation_expression", SqlType::Text),
     ];
     let mut rows = Vec::new();
     for table in catalog.tables() {
@@ -161,7 +162,12 @@ fn columns(catalog: &Catalog) -> RowSet {
                 t(&table.name),
                 t(&col.name),
                 i4(col.ordinal as i32 + 1),
-                col.default.clone().map(SqlValue::Text).unwrap_or(null()),
+                // PostgreSQL reports a generated column's expression under
+                // generation_expression, never as column_default.
+                match (&col.generated, &col.default) {
+                    (None, Some(d)) => t(d),
+                    _ => null(),
+                },
                 t(if col.nullable { "YES" } else { "NO" }),
                 t(&col.ty.information_schema_name()),
                 maxlen,
@@ -175,9 +181,14 @@ fn columns(catalog: &Catalog) -> RowSet {
                 } else {
                     "NO"
                 }),
-                t("NEVER"),
+                t(if col.generated.is_some() {
+                    "ALWAYS"
+                } else {
+                    "NEVER"
+                }),
                 null(),
                 t("YES"),
+                col.generated.clone().map(SqlValue::Text).unwrap_or(null()),
             ]);
         }
     }
@@ -550,7 +561,7 @@ fn pg_attribute(catalog: &Catalog) -> RowSet {
                 }),
                 i4(-1),
                 b(!col.nullable),
-                b(col.default.is_some()),
+                b(col.default.is_some() || col.generated.is_some()),
                 b(false),
                 b(true),
                 t(if col.identity_sequence.is_some() {
@@ -558,7 +569,7 @@ fn pg_attribute(catalog: &Catalog) -> RowSet {
                 } else {
                     ""
                 }),
-                t(""),
+                t(if col.generated.is_some() { "s" } else { "" }),
                 i4(0),
             ]);
         }
@@ -911,7 +922,8 @@ fn pg_attrdef(catalog: &Catalog) -> RowSet {
     let mut oid = 40000;
     for table in catalog.tables() {
         for col in &table.columns {
-            if let Some(def) = &col.default {
+            // A generated column's expression lives in pg_attrdef too.
+            if let Some(def) = col.generated.as_ref().or(col.default.as_ref()) {
                 rows.push(vec![
                     i4(oid),
                     i4(table.oid as i32),
