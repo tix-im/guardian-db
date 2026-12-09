@@ -54,6 +54,8 @@ pub mod stores;
 /// [`sql`] engine. Enabled by the `supabase` feature (which implies `sql`).
 #[cfg(feature = "supabase")]
 pub mod supabase;
+#[cfg(feature = "text-analysis")]
+pub mod text;
 pub mod traits;
 
 #[cfg(test)]

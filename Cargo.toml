@@ -28,7 +28,10 @@ odm = ["dep:guardian-db-derive", "uuid/v4"]
 sentinel = ["dep:image", "dep:ratatui-image"]
 # PostgreSQL-compatible SQL on top of GuardianDB's replicated document storage
 # (the `relational` + `sql` modules).
-sql = ["dep:sqlparser", "dep:rust_decimal", "uuid/v4", "uuid/v1", "uuid/v3", "uuid/v5", "uuid/v6", "uuid/v7", "dep:sha1", "dep:sha2", "dep:md-5", "dep:hmac", "dep:bcrypt", "dep:unicode-normalization", "dep:rust-stemmers"]
+sql = ["dep:sqlparser", "dep:rust_decimal", "uuid/v4", "uuid/v1", "uuid/v3", "uuid/v5", "uuid/v6", "uuid/v7", "dep:sha1", "dep:sha2", "dep:md-5", "dep:hmac", "dep:bcrypt", "text-analysis"]
+# The shared text analyzer (tokenizer, stop lists, Snowball/Porter stemmers)
+# behind SQL full-text search, the full-text index and native-store search.
+text-analysis = ["dep:rust-stemmers", "dep:unicode-normalization"]
 # PostgreSQL wire-protocol server (the `pgwire` module + `guardian-pgwire` binary).
 pgwire = ["sql", "dep:pgwire"]
 # Supabase-compatible HTTP gateway (Kong-shaped REST + Auth) over the `sql`
@@ -171,7 +174,7 @@ image = { version = "0.25", optional = true, default-features = false, features 
 # ODM: `odm`
 guardian-db-derive = { version = "0.17.0", path = "guardian-db-derive", optional = true }
 
-# SQL engine: `sql`
+# SQL engine: `sql` (+ `text-analysis`)
 sqlparser = { version = "0.62", optional = true }
 rust_decimal = { version = "1.37", features = ["serde"], optional = true }
 unicode-normalization = { version = "0.1", optional = true }
