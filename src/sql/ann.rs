@@ -7,8 +7,9 @@
 //! catalog index, *reconciled* on use against the current statement's freshly
 //! loaded table view:
 //!
-//! 1. a commutative fingerprint over the view's `(row_id, version)` pairs
-//!    detects the common no-change case in one O(n) pass with no allocation;
+//! 1. a commutative fingerprint over the view's `(row_id, row content hash)`
+//!    pairs ([`LoadedTable::fingerprint`], memoized per view) detects the
+//!    common no-change case in one O(n) pass;
 //! 2. when the fingerprint moved, a merge pass inserts new/changed vectors
 //!    (an unrelated-column update is recognized by vector content hash and
 //!    does not churn the graph) and tombstones deleted rows;
@@ -188,9 +189,9 @@ impl AnnRuntime {
     }
 
     fn reconcile(&self, state: &mut HnswIndexState, loaded: &LoadedTable, column: &str, oid: u32) {
-        let fp = HnswIndexState::view_fingerprint(
-            loaded.versions.iter().map(|(rid, v)| (rid.as_str(), *v)),
-        );
+        // Content-hash fingerprint: row versions repeat (a re-inserted PK
+        // restarts at 1), so a version fingerprint could skip a change.
+        let fp = loaded.fingerprint();
         if state.is_current(fp) {
             return;
         }

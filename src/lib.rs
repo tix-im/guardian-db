@@ -19,6 +19,8 @@ pub mod db_manifest;
 #[cfg(feature = "embedding")]
 pub mod embedding;
 pub mod events;
+#[cfg(feature = "fts-index")]
+pub mod fts;
 pub mod guardian;
 pub mod keystore;
 pub mod log;
