@@ -107,7 +107,7 @@ fn function_arg_count(f: &sqlparser::ast::Function) -> usize {
 /// `funcs::call_scalar` (including md5, whose evaluation is unsupported).
 /// Keep this allowlist aligned with that dispatch; unclassified
 /// functions must not silently become valid generation expressions.
-fn immutable_builtin(name: &str) -> bool {
+pub(crate) fn immutable_builtin(name: &str) -> bool {
     matches!(
         name,
         "upper"

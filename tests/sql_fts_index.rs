@@ -117,6 +117,42 @@ async fn planner_preserves_keyword_windows_volatile_and_locks() {
     assert_eq!(col(&mut s, "SELECT id FROM kw WHERE guardian_fts_score(to_tsvector('simple', \"select\"), 'fox') > 0 ORDER BY id FOR UPDATE").await, vec!["1", "2"]);
 }
 
+/// Calls that are constant within a statement still use the index: the
+/// one-argument forms (default configuration) and immutable builtins.
+#[tokio::test]
+async fn statement_stable_calls_use_the_index() {
+    let db = db();
+    let mut s = session(&db);
+    ok(
+        &mut s,
+        "CREATE TABLE d (id int PRIMARY KEY, title text, tsv tsvector)",
+    )
+    .await;
+    ok(&mut s, "CREATE INDEX d_tsv ON d USING gin (tsv)").await;
+    ok(
+        &mut s,
+        "INSERT INTO d VALUES (1, 'A', to_tsvector('english', 'quick foxes')), \
+         (2, 'B', to_tsvector('english', 'lazy dog'))",
+    )
+    .await;
+    for query in [
+        "to_tsquery('foxes')",
+        "plainto_tsquery('foxes')",
+        "to_tsquery('english', lower('FOXES'))",
+    ] {
+        let sql = format!("SELECT id FROM d WHERE tsv @@ {query}");
+        assert_eq!(same(&mut s, &sql).await, vec![vec!["1".to_string()]]);
+        assert!(
+            uses(&explain(&mut s, &sql).await, "Fts Index Scan using d_tsv"),
+            "{query}"
+        );
+    }
+    let topk = "SELECT id FROM d WHERE guardian_fts_match(tsv, 'foxes') AND lower(title) = 'a' \
+                ORDER BY guardian_fts_score(tsv, 'foxes') DESC LIMIT 1";
+    assert_eq!(same(&mut s, topk).await, vec![vec!["1".to_string()]]);
+    assert!(uses(&explain(&mut s, topk).await, "Fts Top-K Scan"));
+}
+
 #[tokio::test]
 async fn reordered_thesauri_rebuild_expression_index() {
     let db = db();

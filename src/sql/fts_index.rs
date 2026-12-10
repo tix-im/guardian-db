@@ -1020,7 +1020,7 @@ fn row_constant(e: &Expr) -> bool {
         Expr::Cast { expr, .. } => row_constant(expr),
         Expr::BinaryOp { left, right, .. } => row_constant(left) && row_constant(right),
         Expr::Function(f) => {
-            if f.over.is_some() || f.filter.is_some() || !immutable_call(f) {
+            if f.over.is_some() || f.filter.is_some() || !statement_stable_call(f) {
                 return false;
             }
             match plain_args(&f.args) {
@@ -1032,17 +1032,13 @@ fn row_constant(e: &Expr) -> bool {
     }
 }
 
-/// Fail closed for unclassified functions, including UDFs whose names may
-/// shadow builtins. Text search's implicit configuration is session-dependent.
-fn immutable_call(f: &sqlparser::ast::Function) -> bool {
-    let name = function_dispatch_name(&f.name);
-    let Some(args) = plain_args(&f.args) else {
-        return false;
-    };
-    match name.as_str() {
-        "to_tsquery" | "plainto_tsquery" | "to_tsvector" => args.len() == 2,
-        _ => false,
-    }
+/// Whether a call returns the same value throughout one statement. Fails closed
+/// for UDFs and unclassified functions. One-argument `to_tsquery` and friends
+/// qualify: the default configuration is fixed while a statement runs (they
+/// are STABLE in PostgreSQL, which also index-scans them).
+fn statement_stable_call(f: &sqlparser::ast::Function) -> bool {
+    plain_args(&f.args).is_some()
+        && crate::sql::generated::immutable_builtin(&function_dispatch_name(&f.name))
 }
 
 fn safe_topk_filter(e: &Expr) -> bool {
@@ -1054,7 +1050,7 @@ fn safe_topk_filter(e: &Expr) -> bool {
                 if f.over.is_some()
                     || f.filter.is_some()
                     || plain_args(&f.args).is_none()
-                    || !(immutable_call(f)
+                    || !(statement_stable_call(f)
                         || matches!(name.as_str(), "guardian_fts_match" | "guardian_fts_score"))
                 {
                     safe = false;
