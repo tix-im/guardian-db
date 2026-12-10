@@ -2502,6 +2502,7 @@ fn fk_dml_target(stmt: &Statement) -> Option<(&sqlparser::ast::ObjectName, bool)
                 _ => None,
             }
         }
+        Statement::AlterTable(a) => Some((&a.name, true)),
         _ => None,
     }
 }

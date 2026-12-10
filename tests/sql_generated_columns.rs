@@ -82,6 +82,93 @@ async fn alter_type_rejects_duplicate_generated_unique_values() {
     ok(&mut s, "INSERT INTO t (a) VALUES ('hello')").await;
 }
 
+#[tokio::test]
+async fn alter_type_rewrite_validates_child_foreign_key() {
+    let mut s = session().await;
+    ok(&mut s, "CREATE TABLE parent (id text PRIMARY KEY)").await;
+    ok(&mut s, "CREATE TABLE child (a text, b text GENERATED ALWAYS AS (a::text) STORED REFERENCES parent(id))").await;
+    ok(&mut s, "INSERT INTO parent VALUES ('01')").await;
+    ok(&mut s, "INSERT INTO child (a) VALUES ('01')").await;
+    assert_eq!(
+        err_code(&mut s, "ALTER TABLE child ALTER COLUMN a TYPE int").await,
+        "23503"
+    );
+    assert_eq!(
+        rows_text(&mut s, "SELECT a, b FROM child").await,
+        vec![r(&["01", "01"])]
+    );
+    ok(&mut s, "INSERT INTO parent VALUES ('text')").await;
+    ok(&mut s, "INSERT INTO child (a) VALUES ('text')").await;
+}
+
+#[tokio::test]
+async fn alter_type_rewrite_validates_parent_foreign_key() {
+    let mut s = session().await;
+    ok(
+        &mut s,
+        "CREATE TABLE parent (a text, b text GENERATED ALWAYS AS (a::text) STORED UNIQUE)",
+    )
+    .await;
+    ok(&mut s, "CREATE TABLE child (b text REFERENCES parent(b))").await;
+    ok(&mut s, "INSERT INTO parent (a) VALUES ('01')").await;
+    ok(&mut s, "INSERT INTO child VALUES ('01')").await;
+    assert_eq!(
+        err_code(&mut s, "ALTER TABLE parent ALTER COLUMN a TYPE int").await,
+        "23503"
+    );
+    assert_eq!(
+        rows_text(&mut s, "SELECT a, b FROM parent").await,
+        vec![r(&["01", "01"])]
+    );
+    assert_eq!(
+        rows_text(&mut s, "SELECT b FROM child").await,
+        vec![r(&["01"])]
+    );
+    ok(&mut s, "INSERT INTO parent (a) VALUES ('text')").await;
+}
+
+#[tokio::test]
+async fn alter_type_rewrite_relocates_primary_key() {
+    let mut s = session().await;
+    ok(
+        &mut s,
+        "CREATE TABLE t (a text PRIMARY KEY, b text GENERATED ALWAYS AS (a::text) STORED)",
+    )
+    .await;
+    ok(&mut s, "INSERT INTO t (a) VALUES ('01')").await;
+    ok(&mut s, "ALTER TABLE t ALTER COLUMN a TYPE int").await;
+    assert_eq!(
+        rows_text(&mut s, "SELECT a, b FROM t").await,
+        vec![r(&["1", "1"])]
+    );
+    ok(&mut s, "UPDATE t SET a = 2 WHERE a = 1").await;
+    assert_eq!(
+        rows_text(&mut s, "SELECT a, b FROM t").await,
+        vec![r(&["2", "2"])]
+    );
+    ok(&mut s, "INSERT INTO t (a) VALUES (1)").await;
+    assert_eq!(
+        rows_text(&mut s, "SELECT a, b FROM t ORDER BY a").await,
+        vec![r(&["1", "1"]), r(&["2", "2"])]
+    );
+}
+
+#[tokio::test]
+async fn alter_type_rewrite_checks_self_references_against_final_rows() {
+    let mut s = session().await;
+    ok(&mut s, "CREATE TABLE t (a text PRIMARY KEY, b text GENERATED ALWAYS AS (a::text) STORED, parent text REFERENCES t(a))").await;
+    ok(&mut s, "INSERT INTO t (a) VALUES ('01')").await;
+    ok(&mut s, "UPDATE t SET parent = '01' WHERE a = '01'").await;
+    assert_eq!(
+        err_code(&mut s, "ALTER TABLE t ALTER COLUMN a TYPE int").await,
+        "23503"
+    );
+    assert_eq!(
+        rows_text(&mut s, "SELECT a, b, parent FROM t").await,
+        vec![r(&["01", "01", "01"])]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // INSERT
 // ---------------------------------------------------------------------------

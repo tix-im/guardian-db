@@ -1493,6 +1493,7 @@ impl Exec {
             let new_id = derive_row_id(&table, values).unwrap_or_else(|| rid.clone());
             candidate.apply_insert(new_id, values.clone());
         }
+        self.fk_validate_rewrite(&table, &candidate)?;
         let loaded = std::sync::Arc::make_mut(self.tables.get_mut(q).unwrap());
         loaded.meta = table.clone();
         let collection = table.storage_collection.clone();
