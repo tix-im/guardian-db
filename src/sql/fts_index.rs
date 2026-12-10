@@ -1048,21 +1048,46 @@ fn immutable_call(f: &sqlparser::ast::Function) -> bool {
 fn safe_topk_filter(e: &Expr) -> bool {
     let mut safe = true;
     crate::sql::select::walk_expr(e, &mut |node| {
-        if let Expr::Function(f) = node {
-            let name = function_dispatch_name(&f.name);
-            if f.over.is_some()
-                || f.filter.is_some()
-                || !(immutable_call(f)
-                    || matches!(name.as_str(), "guardian_fts_match" | "guardian_fts_score"))
-            {
-                safe = false;
+        match node {
+            Expr::Function(f) => {
+                let name = function_dispatch_name(&f.name);
+                if f.over.is_some()
+                    || f.filter.is_some()
+                    || plain_args(&f.args).is_none()
+                    || !(immutable_call(f)
+                        || matches!(name.as_str(), "guardian_fts_match" | "guardian_fts_score"))
+                {
+                    safe = false;
+                }
             }
-        }
-        if matches!(
-            node,
-            Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. }
-        ) {
-            safe = false;
+            // Only admit leaves and nodes whose children walk_expr visits. New
+            // expression variants must fail closed until explicitly handled.
+            Expr::Value(_)
+            | Expr::TypedString { .. }
+            | Expr::Identifier(_)
+            | Expr::CompoundIdentifier(_)
+            | Expr::BinaryOp { .. }
+            | Expr::UnaryOp { .. }
+            | Expr::Nested(_)
+            | Expr::IsNull(_)
+            | Expr::IsNotNull(_)
+            | Expr::IsTrue(_)
+            | Expr::IsNotTrue(_)
+            | Expr::IsFalse(_)
+            | Expr::IsNotFalse(_)
+            | Expr::IsUnknown(_)
+            | Expr::IsNotUnknown(_)
+            | Expr::Collate { .. }
+            | Expr::Cast { .. }
+            | Expr::IsDistinctFrom(_, _)
+            | Expr::IsNotDistinctFrom(_, _)
+            | Expr::Between { .. }
+            | Expr::InList { .. }
+            | Expr::Like { .. }
+            | Expr::ILike { .. }
+            | Expr::SimilarTo { .. }
+            | Expr::Case { .. } => {}
+            _ => safe = false,
         }
     });
     safe

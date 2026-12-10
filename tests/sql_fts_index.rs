@@ -90,6 +90,25 @@ async fn planner_preserves_keyword_windows_volatile_and_locks() {
     assert!(!uses(&explain(&mut s, window).await, "Fts Top-K Scan"));
     let volatile = "SELECT id FROM kw WHERE guardian_fts_match(to_tsvector('simple', \"select\"), 'fox') AND gen_random_uuid() IS NOT NULL ORDER BY guardian_fts_score(to_tsvector('simple', \"select\"), 'fox') DESC LIMIT 1";
     assert!(!uses(&explain(&mut s, volatile).await, "Fts Top-K Scan"));
+    for filter in [
+        "trim(gen_random_uuid()::text) IS NOT NULL",
+        "substring(gen_random_uuid()::text from 1 for 1) IS NOT NULL",
+        "position('a' in gen_random_uuid()::text) > 0",
+        "'a' = ANY(ARRAY[gen_random_uuid()::text])",
+    ] {
+        let sql = format!(
+            "SELECT id FROM kw WHERE guardian_fts_match(to_tsvector('simple', \"select\"), 'fox') AND {filter} ORDER BY guardian_fts_score(to_tsvector('simple', \"select\"), 'fox') DESC LIMIT 1"
+        );
+        assert!(
+            !uses(&explain(&mut s, &sql).await, "Fts Top-K Scan"),
+            "{filter}"
+        );
+    }
+    let order_window = "SELECT id FROM kw WHERE guardian_fts_match(to_tsvector('simple', \"select\"), 'fox') ORDER BY guardian_fts_score(to_tsvector('simple', \"select\"), 'fox') DESC, count(*) OVER () LIMIT 1";
+    assert!(!uses(
+        &explain(&mut s, order_window).await,
+        "Fts Top-K Scan"
+    ));
     let volatile_query = "SELECT id FROM kw WHERE guardian_fts_match(to_tsvector('simple', \"select\"), gen_random_uuid()::text)";
     assert!(!uses(
         &explain(&mut s, volatile_query).await,
