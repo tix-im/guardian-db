@@ -1486,6 +1486,14 @@ impl DocumentStore for DocumentStoreWrapper {
             .share_ticket()
             .await
     }
+
+    #[cfg(feature = "fts-index")]
+    fn full_text(&self) -> Option<&dyn crate::traits::FullTextSearch> {
+        self.store
+            .as_any()
+            .downcast_ref::<crate::stores::document_store::GuardianDBDocumentStore>()
+            .map(|s| s as &dyn crate::traits::FullTextSearch)
+    }
 }
 
 #[async_trait::async_trait]

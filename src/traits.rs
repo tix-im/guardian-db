@@ -794,6 +794,205 @@ pub trait DocumentStore: Store {
     /// Replication capability: the peer must open the store passing the ticket in
     /// [`CreateDBOptions::doc_ticket`]. Stores that do not use iroh-docs should return an error.
     async fn share_ticket(&self) -> Result<String, Self::Error>;
+
+    /// The store's native full-text search API, when it has one.
+    ///
+    /// Full-text indexes are local derived state: their definitions are not
+    /// replicated, so applications call
+    /// [`FullTextSearch::ensure_text_index`] on every open.
+    #[cfg(feature = "fts-index")]
+    fn full_text(&self) -> Option<&dyn FullTextSearch> {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native full-text search (RFC 0006 §5, feature `fts-index`).
+// ---------------------------------------------------------------------------
+
+/// One indexed field of a [`TextIndexSpec`].
+#[cfg(feature = "fts-index")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextField {
+    /// RFC 6901 JSON pointer into the document (`/title`, `/meta/tags`).
+    /// Strings are indexed; arrays of strings are joined with spaces; any
+    /// other value (numbers, objects, missing) contributes nothing.
+    pub path: String,
+    /// Query-time weight of this field for queries without a `field:`
+    /// prefix. Not part of the index identity: changing it never rebuilds.
+    pub boost: f32,
+}
+
+#[cfg(feature = "fts-index")]
+impl TextField {
+    /// A field at `path` with boost 1.0.
+    pub fn new(path: impl Into<String>) -> Self {
+        TextField {
+            path: path.into(),
+            boost: 1.0,
+        }
+    }
+
+    /// Set the query-time boost.
+    pub fn boost(mut self, boost: f32) -> Self {
+        self.boost = boost;
+        self
+    }
+}
+
+/// Definition of a native full-text index over a document store.
+///
+/// The index identity is `(config, field paths)`: changing either wipes and
+/// rebuilds the index; changing boosts or `store_on_disk` does not change
+/// what is indexed (`store_on_disk` moves the index between RAM and disk).
+#[cfg(feature = "fts-index")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextIndexSpec {
+    /// Index name, unique per store: 1–64 characters of `[A-Za-z0-9_-]`
+    /// (it names the on-disk directory).
+    pub name: String,
+    /// Text search configuration (`english`, `simple`, `german`, …), the
+    /// same names as SQL `to_tsvector`.
+    pub config: String,
+    /// Indexed fields (at least one).
+    pub fields: Vec<TextField>,
+    /// Where the index lives. `None`: on disk under the instance directory,
+    /// except for stores with a payload codec (an inverted index on disk is
+    /// plaintext), which default to RAM. `Some(true)` forces disk,
+    /// `Some(false)` forces RAM (rebuilt on every open).
+    pub store_on_disk: Option<bool>,
+}
+
+#[cfg(feature = "fts-index")]
+impl TextIndexSpec {
+    /// An index named `name` using `config`, with no fields yet.
+    pub fn new(name: impl Into<String>, config: impl Into<String>) -> Self {
+        TextIndexSpec {
+            name: name.into(),
+            config: config.into(),
+            fields: Vec::new(),
+            store_on_disk: None,
+        }
+    }
+
+    /// Add a field.
+    pub fn field(mut self, field: TextField) -> Self {
+        self.fields.push(field);
+        self
+    }
+
+    /// Choose the index location explicitly (see [`Self::store_on_disk`]).
+    pub fn store_on_disk(mut self, on_disk: bool) -> Self {
+        self.store_on_disk = Some(on_disk);
+        self
+    }
+}
+
+/// Options for [`FullTextSearch::search`].
+#[cfg(feature = "fts-index")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchOptions {
+    /// Most hits returned (default 10).
+    pub limit: usize,
+    /// Hits skipped before the first returned one (default 0).
+    pub offset: usize,
+    /// Attach each hit's decoded document (default false).
+    pub with_documents: bool,
+    /// Attach highlighted snippets (`<b>…</b>`, HTML-escaped) per field
+    /// that matched (default false).
+    pub snippets: bool,
+}
+
+#[cfg(feature = "fts-index")]
+impl Default for SearchOptions {
+    fn default() -> Self {
+        SearchOptions {
+            limit: 10,
+            offset: 0,
+            with_documents: false,
+            snippets: false,
+        }
+    }
+}
+
+#[cfg(feature = "fts-index")]
+impl SearchOptions {
+    pub fn limit(mut self, limit: usize) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    pub fn offset(mut self, offset: usize) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    pub fn with_documents(mut self, yes: bool) -> Self {
+        self.with_documents = yes;
+        self
+    }
+
+    pub fn snippets(mut self, yes: bool) -> Self {
+        self.snippets = yes;
+        self
+    }
+}
+
+/// One search result.
+#[cfg(feature = "fts-index")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchHit {
+    /// The document key.
+    pub key: String,
+    /// BM25 score (higher is better).
+    pub score: f32,
+    /// The decoded document, with [`SearchOptions::with_documents`].
+    pub document: Option<serde_json::Value>,
+    /// Field path → highlighted fragment, with [`SearchOptions::snippets`];
+    /// only fields with at least one highlighted term are present.
+    pub snippets: std::collections::HashMap<String, String>,
+}
+
+/// Native full-text search over a store (see RFC 0006 §5).
+///
+/// # Query language
+///
+/// Terms (analyzed like `to_tsvector` with the index config), `"phrases"`,
+/// `prefix*`, `fuzzy~N` (N ≤ 2), `AND` / `OR` / `NOT`, `+` / `-`,
+/// parentheses, `^boost`, and `field:` scoping. A field is named by its
+/// pointer path with the leading `/` dropped and `/` replaced by `.`
+/// (`/meta/title` → `meta.title`), or by its last segment (`title`) when no
+/// other field of the index shares it. Unscoped terms search every field,
+/// weighted by the field boosts.
+#[cfg(feature = "fts-index")]
+#[async_trait::async_trait]
+pub trait FullTextSearch: Send + Sync {
+    /// Create the index, or reopen it. Idempotent: an unchanged spec is a
+    /// no-op; a changed one rebuilds. Catches up with the store contents.
+    async fn ensure_text_index(&self, spec: TextIndexSpec) -> Result<(), GuardianError>;
+
+    /// Drop an index and delete its files. Unknown names are a no-op.
+    async fn drop_text_index(&self, name: &str) -> Result<(), GuardianError>;
+
+    /// The active index definitions.
+    async fn text_indexes(&self) -> Result<Vec<TextIndexSpec>, GuardianError>;
+
+    /// Run a query against an index: BM25-ranked hits, ties by key.
+    async fn search(
+        &self,
+        index: &str,
+        query: &str,
+        opts: SearchOptions,
+    ) -> Result<Vec<SearchHit>, GuardianError>;
+
+    /// Diagnostic counters of an index (`None`: unknown index, or not
+    /// supported by this store).
+    fn text_index_stats(
+        &self,
+        _index: &str,
+    ) -> Option<crate::stores::document_store::text_index::TextIndexStats> {
+        None
+    }
 }
 
 /// Index holds the current state of a store. It processes the operation
