@@ -25,7 +25,7 @@ use unicode_normalization::UnicodeNormalization;
 
 /// Version of the analyzer's observable behaviour (tokens, lexemes,
 /// positions). Persisted indexes record it and rebuild when it changes.
-pub const ANALYZER_VERSION: u32 = 1;
+pub const ANALYZER_VERSION: u32 = 2;
 
 /// Highest storable lexeme position (PostgreSQL `MAXENTRYPOS - 1`); larger
 /// positions clamp here.
