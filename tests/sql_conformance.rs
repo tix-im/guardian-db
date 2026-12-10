@@ -1507,6 +1507,8 @@ async fn cache_reflects_ddl_within_a_transaction() {
     assert_eq!(&err_code(&mut s, "SELECT d FROM t").await, "42703");
 }
 
+// EXPLAIN exists only with a derived-index feature (it reports index use).
+#[cfg(any(feature = "vector-index", feature = "fts-index"))]
 #[tokio::test]
 async fn explain_select_for_update_takes_no_row_locks() {
     use std::sync::Arc;
