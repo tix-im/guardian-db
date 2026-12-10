@@ -285,6 +285,11 @@ path = "tests/sql_extensions.rs"
 required-features = ["sql"]
 
 [[test]]
+name = "document_store_fts"
+path = "tests/document_store_fts.rs"
+required-features = ["fts-index"]
+
+[[test]]
 name = "sql_vector_index"
 path = "tests/sql_vector_index.rs"
 required-features = ["vector-index"]
