@@ -369,6 +369,7 @@ impl FtsIndex {
         let inner = &self.inner;
         inner.check_open()?;
         let mut rs = inner.reconcile.lock();
+        inner.check_open()?;
         if let Some(fp) = fingerprint
             && inner.fingerprint.lock().map(|(f, _)| f) == Some(fp)
         {
@@ -425,7 +426,11 @@ impl FtsIndex {
             }
         }
         for (rid, k) in rs.known.iter() {
-            if seen.contains(rid.as_str()) || exclude(rid) {
+            if seen.contains(rid.as_str()) {
+                continue;
+            }
+            if exclude(rid) {
+                excluded_any = true;
                 continue;
             }
             let op = matches!(k, Known::Doc(_)).then(|| Op::Delete { rid: rid.clone() });
@@ -453,13 +458,11 @@ impl FtsIndex {
             if let Some(op) = op {
                 rs.seq += 1;
                 let seq = rs.seq;
-                if !bulk {
-                    let doc = match &op {
-                        Op::Upsert { doc, .. } => Some(doc.clone()),
-                        Op::Delete { .. } => None,
-                    };
-                    delta_entries.push((rid.clone(), DeltaEntry { seq, doc }));
-                }
+                let doc = match &op {
+                    Op::Upsert { doc, .. } => Some(doc.clone()),
+                    Op::Delete { .. } => None,
+                };
+                delta_entries.push((rid.clone(), DeltaEntry { seq, doc }));
                 ops.push((seq, op));
             }
             match known {
@@ -493,10 +496,12 @@ impl FtsIndex {
                 result = submit_wait(inner, JobKind::Commit);
             }
             if let Err(e) = result {
-                // Forget what we believed indexed: the next reconcile
-                // rebuilds (re-adds delete their rid first, so no dups).
-                inner.pending.lock().clear();
-                rs.known.clear();
+                inner.pending.lock().extend(ops);
+                let mut st = inner.search.write();
+                let delta = Arc::make_mut(&mut st.delta);
+                for (rid, entry) in delta_entries {
+                    delta.insert(rid, entry);
+                }
                 *inner.fingerprint.lock() = None;
                 return Err(e);
             }
@@ -541,6 +546,7 @@ impl FtsIndex {
         let inner = &self.inner;
         inner.check_open()?;
         let mut rs = inner.reconcile.lock();
+        inner.check_open()?;
         let prev = rs.known.get(rid).copied();
         let had_doc = matches!(prev, Some(Known::Doc(_)));
         // (new known state, op: None = no index change)
@@ -674,6 +680,7 @@ impl FtsIndex {
     /// Flush, close the writer (waiting for merges) and release the
     /// directory. Further use of this handle errors.
     pub fn close(&self) -> Result<()> {
+        let _admission = self.inner.reconcile.lock();
         if self.inner.closed.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -1369,13 +1376,21 @@ impl Committer {
         if ops.is_empty() {
             return Ok(());
         }
-        self.ensure_writer(inner)?;
+        if let Err(e) = self.ensure_writer(inner) {
+            inner.pending.lock().splice(0..0, ops);
+            return Err(e);
+        }
         let guard = inner.writer.lock();
         let writer = guard.as_ref().expect("writer ensured");
-        for (seq, op) in ops {
+        let mut ops = ops.into_iter();
+        while let Some((seq, op)) = ops.next() {
             writer.delete_term(Term::from_field_text(inner.rid_field, op.rid()));
             if let Op::Upsert { rid, hash, doc } = &op {
-                writer.add_document(inner.to_tantivy(rid, *hash, doc))?;
+                if let Err(e) = writer.add_document(inner.to_tantivy(rid, *hash, doc)) {
+                    let mut pending = inner.pending.lock();
+                    pending.splice(0..0, std::iter::once((seq, op)).chain(ops));
+                    return Err(e.into());
+                }
             }
             inner.applied_seq.store(seq, Ordering::Release);
         }
@@ -1430,5 +1445,66 @@ impl Committer {
         };
         self.open.retain(|e| e.0 != inner.id);
         committed.and(closed)
+    }
+}
+
+#[cfg(test)]
+mod correctness_tests {
+    use super::*;
+
+    fn index() -> Arc<FtsIndex> {
+        FtsIndex::open(FtsIndexOptions::new(
+            vec!["text".into()],
+            TsConfig::Simple,
+            1,
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn excluded_absent_row_does_not_publish_fingerprint() {
+        let index = index();
+        index
+            .upsert("old", 1, Some(FtsDoc::single(vec![])))
+            .unwrap();
+        index
+            .reconcile([], &|rid| rid == "old", Some(42), |_| unreachable!())
+            .unwrap();
+        let outcome = index
+            .reconcile([], &|_| false, Some(42), |_| unreachable!())
+            .unwrap();
+        assert!(!outcome.fast_path);
+        assert_eq!(outcome.removed, 1);
+    }
+
+    #[test]
+    fn failed_writer_open_preserves_pending() {
+        let index = index();
+        let writer: IndexWriter = index
+            .inner
+            .index
+            .writer_with_options(writer_options(MIN_WRITER_MEMORY_BYTES))
+            .unwrap();
+        index.upsert("a", 1, Some(FtsDoc::single(vec![]))).unwrap();
+        assert!(index.flush().is_err());
+        assert_eq!(index.inner.pending.lock().len(), 1);
+        assert_eq!(index.inner.applied_seq.load(Ordering::Acquire), 0);
+        writer.wait_merging_threads().unwrap();
+        index.flush().unwrap();
+        assert_eq!(index.stats().committed_docs, 1);
+    }
+
+    #[test]
+    fn close_drains_and_rejects_later_mutations() {
+        let index = index();
+        index.upsert("a", 1, Some(FtsDoc::single(vec![]))).unwrap();
+        index.close().unwrap();
+        assert_eq!(index.stats().committed_docs, 1);
+        assert!(index.upsert("b", 2, Some(FtsDoc::single(vec![]))).is_err());
+        assert!(
+            index
+                .reconcile([], &|_| false, None, |_| unreachable!())
+                .is_err()
+        );
     }
 }
