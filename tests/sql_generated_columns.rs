@@ -63,6 +63,92 @@ fn r(v: &[&str]) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn generated_qualified_names_functions_and_keyword_rename() {
+    let mut s = session().await;
+    assert_eq!(
+        err_code(
+            &mut s,
+            "CREATE TABLE t (a int, b int GENERATED ALWAYS AS (other.t.a) STORED)"
+        )
+        .await,
+        "42P17"
+    );
+    assert_eq!(
+        err_code(
+            &mut s,
+            "CREATE TABLE t (a int, b int GENERATED ALWAYS AS (public.other.a) STORED)"
+        )
+        .await,
+        "42P17"
+    );
+    for expr in [
+        "auth.uid()::text",
+        "auth.role()",
+        "auth.jwt()::text",
+        "guardian_fts_score(a, 'x')::text",
+    ] {
+        assert_eq!(
+            err_code(
+                &mut s,
+                &format!("CREATE TABLE t (a text, b text GENERATED ALWAYS AS ({expr}) STORED)")
+            )
+            .await,
+            "42P17",
+            "{expr}"
+        );
+    }
+    assert_eq!(
+        err_code(
+            &mut s,
+            "CREATE TABLE t (a int, b int GENERATED ALWAYS AS (missing_fn(a)) STORED)"
+        )
+        .await,
+        "42883"
+    );
+    ok(
+        &mut s,
+        "CREATE TABLE t (a int, b int GENERATED ALWAYS AS (public.t.a + 1) STORED)",
+    )
+    .await;
+    ok(&mut s, "ALTER TABLE t RENAME COLUMN a TO \"null\"").await;
+    ok(&mut s, "INSERT INTO t (\"null\") VALUES (2)").await;
+    assert_eq!(scalar(&mut s, "SELECT b FROM t").await, "3");
+}
+
+#[tokio::test]
+async fn generated_expressions_wait_for_before_row_triggers() {
+    let mut s = session().await;
+    ok(&mut s, "CREATE TABLE t (id int PRIMARY KEY, a int, b int GENERATED ALWAYS AS (10 / a) STORED CHECK (b > 0))").await;
+    ok(&mut s, "CREATE FUNCTION fix_a() RETURNS trigger AS $$ BEGIN NEW.a := 2; RETURN NEW; END; $$ LANGUAGE plpgsql").await;
+    ok(
+        &mut s,
+        "CREATE TRIGGER ins BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION fix_a()",
+    )
+    .await;
+    ok(
+        &mut s,
+        "CREATE TRIGGER upd BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION fix_a()",
+    )
+    .await;
+    ok(&mut s, "INSERT INTO t (id, a) VALUES (1, 0)").await;
+    ok(&mut s, "UPDATE t SET a = 0 WHERE id = 1").await;
+    ok(
+        &mut s,
+        "INSERT INTO t (id, a) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET a = 0",
+    )
+    .await;
+    ok(
+        &mut s,
+        "INSERT INTO t (id, a) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET a = -1",
+    )
+    .await;
+    assert_eq!(
+        rows_text(&mut s, "SELECT a, b FROM t").await,
+        vec![r(&["2", "5"])]
+    );
+}
+
+#[tokio::test]
 async fn alter_type_rejects_duplicate_generated_unique_values() {
     let mut s = session().await;
     ok(

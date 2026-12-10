@@ -266,7 +266,6 @@ impl Exec {
                                 &values,
                                 &do_update.assignments,
                                 do_update.selection.as_ref(),
-                                &gen_plan,
                             )?;
                             let Some(new_vals) = new_vals else { continue };
                             // The conflict update is an UPDATE for trigger
@@ -274,7 +273,7 @@ impl Exec {
                             // (existing → new), suppression skips the update
                             // (PostgreSQL), and constraints re-run on the
                             // trigger-final values.
-                            let new_vals = if has_triggers {
+                            let mut new_vals = if has_triggers {
                                 match self.fire_before_row(
                                     &table,
                                     TriggerOp::Update,
@@ -282,19 +281,15 @@ impl Exec {
                                     Some(new_vals),
                                     conflict_set_cols.as_ref(),
                                 )? {
-                                    Some(mut v) => {
-                                        // Recompute after the trigger.
-                                        self.apply_generated(&table, &gen_plan, &mut v)?;
-                                        v
-                                    }
+                                    Some(v) => v,
                                     None => continue,
                                 }
                             } else {
                                 new_vals
                             };
-                            if has_triggers {
-                                self.check_row_constraints(&table, &new_vals)?;
-                            }
+                            self.apply_generated(&table, &gen_plan, &mut new_vals)?;
+                            self.check_row_constraints(&table, &new_vals)?;
+                            self.check_unique_for(&q, &new_vals, Some(&existing_id))?;
                             self.rls_check_new_row(
                                 &q,
                                 &table,
@@ -552,7 +547,6 @@ impl Exec {
         excluded: &RowValues,
         assignments: &[sqlparser::ast::Assignment],
         selection: Option<&sqlparser::ast::Expr>,
-        gen_plan: &crate::sql::generated::GeneratedPlan,
     ) -> Result<Option<RowValues>> {
         let existing = self
             .tables
@@ -605,8 +599,6 @@ impl Exec {
             let coerced = coerce_to_col(value, table, &col)?;
             new_values.insert(col, coerced);
         }
-        self.apply_generated(table, gen_plan, &mut new_values)?;
-        self.check_row_constraints(table, &new_values)?;
         Ok(Some(new_values))
     }
 
@@ -707,9 +699,17 @@ impl Exec {
                 let coerced = coerce_to_col(value, &table, &col)?;
                 new_values.insert(col, coerced);
             }
-            // Recompute after SET (so BEFORE triggers observe consistent
-            // values) and again after BEFORE triggers, below.
-            self.apply_generated(&table, &gen_plan, &mut new_values)?;
+            // Preserve the existing trigger-visible value when speculative
+            // recomputation fails; the final computation follows the trigger.
+            if has_triggers {
+                let mut preview = new_values.clone();
+                if self
+                    .apply_generated(&table, &gen_plan, &mut preview)
+                    .is_ok()
+                {
+                    new_values = preview;
+                }
+            }
             // BEFORE ROW triggers run on the assignment result, before
             // NOT NULL/CHECK/row security (which then apply to the
             // trigger-final values) — PostgreSQL's ordering.
@@ -723,13 +723,13 @@ impl Exec {
                 )? {
                     Some(v) => {
                         new_values = v;
-                        self.apply_generated(&table, &gen_plan, &mut new_values)?;
                     }
                     // Suppressed: the row keeps its old values and is
                     // excluded from the count and RETURNING.
                     None => continue,
                 }
             }
+            self.apply_generated(&table, &gen_plan, &mut new_values)?;
             self.check_row_constraints(&table, &new_values)?;
             // Row security: the updated row must pass UPDATE WITH CHECK
             // (falling back to USING), like PostgreSQL.

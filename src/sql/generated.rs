@@ -19,7 +19,7 @@ use crate::relational::catalog::{Column, Table};
 use crate::relational::{Catalog, FunctionVolatility, SqlValue};
 use crate::sql::error::{Result, SqlError};
 use crate::sql::exec::{Exec, Frame};
-use crate::sql::names::{ident_name, object_name_parts};
+use crate::sql::names::{function_dispatch_name, ident_name};
 use crate::sql::store::RowValues;
 use sqlparser::ast::{
     AccessExpr, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, Subscript,
@@ -91,13 +91,9 @@ fn not_immutable() -> SqlError {
     SqlError::InvalidObjectDefinition("generation expression is not immutable".into())
 }
 
-/// The lower-cased last name part of a function call.
+/// Use the same qualified dispatch name as expression evaluation.
 fn function_name(f: &sqlparser::ast::Function) -> String {
-    object_name_parts(&f.name)
-        .last()
-        .cloned()
-        .unwrap_or_default()
-        .to_ascii_lowercase()
+    function_dispatch_name(&f.name)
 }
 
 fn function_arg_count(f: &sqlparser::ast::Function) -> usize {
@@ -105,6 +101,57 @@ fn function_arg_count(f: &sqlparser::ast::Function) -> usize {
         FunctionArguments::List(l) => l.args.len(),
         _ => 0,
     }
+}
+
+/// Supported scalar builtins known to be independent of session state.
+/// Keep this allowlist aligned with `funcs::call_scalar`; unclassified
+/// functions must not silently become valid generation expressions.
+fn immutable_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "upper"
+            | "lower"
+            | "length"
+            | "char_length"
+            | "character_length"
+            | "octet_length"
+            | "trim"
+            | "btrim"
+            | "ltrim"
+            | "rtrim"
+            | "reverse"
+            | "substr"
+            | "substring"
+            | "replace"
+            | "concat"
+            | "concat_ws"
+            | "left"
+            | "right"
+            | "coalesce"
+            | "nullif"
+            | "greatest"
+            | "least"
+            | "abs"
+            | "ceil"
+            | "ceiling"
+            | "floor"
+            | "sign"
+            | "trunc"
+            | "round"
+            | "sqrt"
+            | "power"
+            | "pow"
+            | "mod"
+            | "array_length"
+            | "array_to_string"
+            | "cardinality"
+            | "to_tsvector"
+            | "to_tsquery"
+            | "plainto_tsquery"
+            | "ts_rank"
+            | "numnode"
+            | "strip"
+    )
 }
 
 /// Pre-order walk over an expression tree, mutably. `f` returns whether to
@@ -312,6 +359,7 @@ fn walk_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> Result<bool>) -> Resul
 /// rename never invalidates the stored expression.
 pub(crate) fn validate_generation_expr(
     catalog: &Catalog,
+    schema: &str,
     table: &str,
     columns: &[Column],
     self_col: &str,
@@ -328,7 +376,7 @@ pub(crate) fn validate_generation_expr(
                 let names: Vec<String> = parts.iter().map(ident_name).collect();
                 let (qual, col) = match names.as_slice() {
                     [t, c] => (t.clone(), c.clone()),
-                    [_s, t, c] => (t.clone(), c.clone()),
+                    [s, t, c] if s == schema => (t.clone(), c.clone()),
                     _ => {
                         return Err(SqlError::InvalidObjectDefinition(format!(
                             "invalid column reference in column generation expression: {}",
@@ -364,19 +412,61 @@ pub(crate) fn validate_generation_expr(
                             .into(),
                     ));
                 }
-                if NON_IMMUTABLE_BUILTINS.contains(&name.as_str()) {
+                if NON_IMMUTABLE_BUILTINS.contains(&name.as_str())
+                    || matches!(
+                        name.as_str(),
+                        "auth.uid"
+                            | "auth.role"
+                            | "auth.jwt"
+                            | "guardian_fts_score"
+                            | "guardian_fts_match"
+                            | "ts_headline"
+                    )
+                    || name.starts_with("pg_advisory_")
+                    || matches!(
+                        name.as_str(),
+                        "pg_notify"
+                            | "pg_get_userbyid"
+                            | "pg_table_is_visible"
+                            | "pg_type_is_visible"
+                            | "pg_function_is_visible"
+                            | "pg_is_in_recovery"
+                            | "has_schema_privilege"
+                            | "has_table_privilege"
+                            | "has_database_privilege"
+                            | "has_column_privilege"
+                            | "pg_get_expr"
+                            | "pg_get_constraintdef"
+                            | "pg_get_indexdef"
+                            | "pg_get_viewdef"
+                            | "pg_get_functiondef"
+                            | "obj_description"
+                            | "col_description"
+                            | "shobj_description"
+                            | "format_type"
+                            | "to_char"
+                    )
+                {
                     return Err(not_immutable());
                 }
                 if CONFIG_DEPENDENT_FTS.contains(&name.as_str()) && function_arg_count(func) < 2 {
                     return Err(not_immutable());
                 }
-                // User-defined functions must be declared IMMUTABLE (every
-                // overload of the name, since resolution happens at runtime).
-                if catalog
-                    .functions()
-                    .any(|f| f.name == name && f.volatility != FunctionVolatility::Immutable)
-                {
-                    return Err(not_immutable());
+                // Match the evaluator's name-and-arity UDF resolution.
+                if !immutable_builtin(&name) {
+                    // Extension dispatch precedes UDF lookup. Its functions do
+                    // not yet carry volatility metadata, so fail closed.
+                    if crate::sql::ext::function_owner(&name).is_some() {
+                        return Err(not_immutable());
+                    }
+                    if let Some(def) = catalog.find_function(None, &name, function_arg_count(func))
+                    {
+                        if def.volatility != FunctionVolatility::Immutable || def.returns_trigger {
+                            return Err(not_immutable());
+                        }
+                    } else {
+                        return Err(SqlError::UndefinedFunction(format!("{name}(...)")));
+                    }
                 }
             }
             Expr::Value(v) if matches!(v.value, sqlparser::ast::Value::Placeholder(_)) => {
@@ -423,6 +513,7 @@ pub(crate) fn validate_table(catalog: &Catalog, table: &mut Table) -> Result<()>
             let expr = crate::sql::parser::parse_expr(text)?;
             col.generated = Some(validate_generation_expr(
                 catalog,
+                &table.schema,
                 &table.name,
                 &snapshot,
                 &col.name,
@@ -478,7 +569,7 @@ fn plain_ident(name: &str) -> Ident {
         && name
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-    if simple {
+    if simple && !sqlparser::keywords::ALL_KEYWORDS.contains(&name.to_ascii_uppercase().as_str()) {
         Ident::new(name)
     } else {
         Ident::with_quote('"', name)
