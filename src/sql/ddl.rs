@@ -1497,16 +1497,29 @@ impl Exec {
         let loaded = std::sync::Arc::make_mut(self.tables.get_mut(q).unwrap());
         loaded.meta = table.clone();
         let collection = table.storage_collection.clone();
-        for (rid, _) in &rewritten {
-            loaded.apply_delete(rid);
+        // Only rows whose key-derived id moved are deleted; storage applies the
+        // mutations one by one, so deleting the rest first would leave the
+        // table empty if the rewrite were interrupted.
+        let rewritten: Vec<_> = rewritten
+            .into_iter()
+            .map(|(old, values)| {
+                let new = derive_row_id(&table, &values).unwrap_or_else(|| old.clone());
+                (old, new, values)
+            })
+            .collect();
+        for (old, _, _) in rewritten.iter().filter(|(old, new, _)| old != new) {
+            loaded.apply_delete(old);
             self.mutations.lock().unwrap().push(Mutation::Delete {
                 collection: collection.clone(),
-                row_id: rid.clone(),
+                row_id: old.clone(),
             });
         }
-        for (rid, values) in rewritten {
-            let rid = derive_row_id(&table, &values).unwrap_or(rid);
-            loaded.apply_insert(rid.clone(), values.clone());
+        for (old, rid, values) in rewritten {
+            if old == rid {
+                loaded.apply_update(&rid, values.clone());
+            } else {
+                loaded.apply_insert(rid.clone(), values.clone());
+            }
             let version = loaded.version_of(&rid);
             let doc = encode_row(&table, &rid, &values, version);
             self.mutations.lock().unwrap().push(Mutation::Put {

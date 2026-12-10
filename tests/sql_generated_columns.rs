@@ -1222,3 +1222,85 @@ async fn patch_row_recomputes_generated_columns() {
         vec![r(&["41", "42"])]
     );
 }
+
+/// Storage that counts row deletes, to observe what a rewrite persists.
+#[derive(Default)]
+struct CountingStorage {
+    inner: MemoryStorage,
+    deletes: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl RelationalStorage for CountingStorage {
+    async fn scan(
+        &self,
+        c: &str,
+    ) -> guardian_db::relational::Result<Vec<(String, serde_json::Value)>> {
+        self.inner.scan(c).await
+    }
+    async fn get(
+        &self,
+        c: &str,
+        id: &str,
+    ) -> guardian_db::relational::Result<Option<serde_json::Value>> {
+        self.inner.get(c, id).await
+    }
+    async fn put(
+        &self,
+        c: &str,
+        id: &str,
+        doc: &serde_json::Value,
+    ) -> guardian_db::relational::Result<()> {
+        self.inner.put(c, id, doc).await
+    }
+    async fn delete(&self, c: &str, id: &str) -> guardian_db::relational::Result<()> {
+        self.deletes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.delete(c, id).await
+    }
+    async fn truncate(&self, c: &str) -> guardian_db::relational::Result<()> {
+        self.inner.truncate(c).await
+    }
+    async fn load_catalog(&self) -> guardian_db::relational::Result<Option<serde_json::Value>> {
+        self.inner.load_catalog().await
+    }
+    async fn save_catalog(&self, c: &serde_json::Value) -> guardian_db::relational::Result<()> {
+        self.inner.save_catalog(c).await
+    }
+}
+
+/// A type rewrite deletes only rows whose key moved: storage applies mutations
+/// one at a time, so deleting everything first could lose the table.
+#[tokio::test]
+async fn alter_type_rewrite_deletes_only_moved_rows() {
+    let storage = Arc::new(CountingStorage::default());
+    let db = Arc::new(Database::new(storage.clone(), "app"));
+    let mut s = Session::new(db, "guardian");
+    s.execute(
+        "CREATE TABLE t (id int PRIMARY KEY, a text, b text GENERATED ALWAYS AS (a::text) STORED)",
+    )
+    .await
+    .unwrap();
+    s.execute("INSERT INTO t (id, a) VALUES (1, '01'), (2, '2')")
+        .await
+        .unwrap();
+    s.execute("ALTER TABLE t ALTER COLUMN a TYPE int")
+        .await
+        .unwrap();
+    assert_eq!(
+        storage.deletes.load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    match s
+        .execute("SELECT b FROM t ORDER BY id")
+        .await
+        .unwrap()
+        .pop()
+    {
+        Some(ExecResult::Rows { rows, .. }) => {
+            let got: Vec<_> = rows.iter().map(|r| r[0].to_text().unwrap()).collect();
+            assert_eq!(got, ["1", "2"]);
+        }
+        _ => panic!("expected rows"),
+    }
+}
