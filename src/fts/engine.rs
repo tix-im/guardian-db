@@ -55,13 +55,13 @@ use super::tokenizer::{AnalyzerTokenizer, tokenizer_name};
 use super::{FtsDoc, FtsError, Result};
 use crate::text::analyzer::{ANALYZER_VERSION, TsConfig};
 use parking_lot::{Mutex, RwLock};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, OnceLock, Weak};
-use tantivy::collector::{DocSetCollector, TopDocs};
+use tantivy::collector::{Collector, DocSetCollector, SegmentCollector};
 use tantivy::directory::MmapDirectory;
 use tantivy::indexer::IndexWriterOptions;
 use tantivy::query::{
@@ -790,19 +790,13 @@ impl FtsSnapshot {
         }
         let query = self.inner.compile(plan);
         let searcher = &self.searcher;
-        // Collect every matching committed document so equal-score hits at
-        // the cutoff are ordered by row id before truncation.
-        let max_doc: usize = searcher
-            .segment_readers()
-            .iter()
-            .map(|r| r.max_doc() as usize)
-            .sum();
-        let limit = max_doc.max(1);
-        let collector = TopDocs::with_limit(limit).order_by_score();
+        // Delta entries can shadow at most delta.len() committed hits.
+        let limit = k.saturating_add(self.delta.len());
+        let collector = RidTopDocs { limit };
         let hits =
             searcher.search_with_statistics_provider(query.as_ref(), &collector, &self.stats)?;
         let mut rids = RidResolver::new(searcher, self.inner.rid_field);
-        let mut out: Vec<(String, f32)> = Vec::with_capacity(k + 1);
+        let mut out: Vec<(String, f32)> = Vec::new();
         for (score, addr) in hits {
             let rid = rids.resolve(addr)?;
             if !self.delta.contains_key(&rid) {
@@ -822,6 +816,118 @@ impl FtsSnapshot {
         out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         out.truncate(k);
         Ok(out)
+    }
+}
+
+// String ordinals are lexicographically ordered within a segment. Keeping
+// its best `limit` hits is sufficient for the global best `limit`, even
+// though ordinals from different segments cannot be compared directly.
+struct RidTopDocs {
+    limit: usize,
+}
+
+struct RankedHit {
+    score: f32,
+    ord: u64,
+    doc: u32,
+}
+
+impl PartialEq for RankedHit {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for RankedHit {}
+impl PartialOrd for RankedHit {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for RankedHit {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| self.ord.cmp(&other.ord))
+            .then_with(|| self.doc.cmp(&other.doc))
+    }
+}
+
+struct RidSegmentCollector {
+    limit: usize,
+    segment: u32,
+    column: tantivy::columnar::StrColumn,
+    hits: BinaryHeap<RankedHit>,
+    missing: bool,
+}
+
+impl SegmentCollector for RidSegmentCollector {
+    type Fruit = (bool, Vec<(f32, DocAddress)>);
+
+    fn collect(&mut self, doc: u32, score: f32) {
+        let Some(ord) = self.column.term_ords(doc).next() else {
+            self.missing = true;
+            return;
+        };
+        let hit = RankedHit { score, ord, doc };
+        if self.hits.len() < self.limit {
+            self.hits.push(hit);
+        } else if self.hits.peek().is_some_and(|worst| hit < *worst) {
+            self.hits.pop();
+            self.hits.push(hit);
+        }
+    }
+
+    fn harvest(self) -> Self::Fruit {
+        (
+            self.missing,
+            self.hits
+                .into_iter()
+                .map(|hit| (hit.score, DocAddress::new(self.segment, hit.doc)))
+                .collect(),
+        )
+    }
+}
+
+impl Collector for RidTopDocs {
+    type Fruit = Vec<(f32, DocAddress)>;
+    type Child = RidSegmentCollector;
+
+    fn for_segment(
+        &self,
+        segment: u32,
+        reader: &tantivy::SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        let column = reader.fast_fields().str(F_RID)?.ok_or_else(|| {
+            tantivy::TantivyError::InvalidArgument("rid fast column missing".into())
+        })?;
+        Ok(RidSegmentCollector {
+            limit: self.limit,
+            segment,
+            column,
+            hits: BinaryHeap::new(),
+            missing: false,
+        })
+    }
+
+    fn requires_scoring(&self) -> bool {
+        true
+    }
+
+    fn merge_fruits(
+        &self,
+        fruits: Vec<<Self::Child as SegmentCollector>::Fruit>,
+    ) -> tantivy::Result<Self::Fruit> {
+        let mut hits = Vec::new();
+        for (missing, segment_hits) in fruits {
+            if missing {
+                return Err(tantivy::TantivyError::InvalidArgument(
+                    "document without rid".into(),
+                ));
+            }
+            hits.extend(segment_hits);
+        }
+        Ok(hits)
     }
 }
 
@@ -1528,6 +1634,15 @@ mod correctness_tests {
             assert_eq!(
                 hits.iter().map(|h| h.0.as_str()).collect::<Vec<_>>(),
                 ["a", "z"]
+            );
+            // SQL offset pages request offset + limit and discard the prefix.
+            assert_eq!(
+                hits.iter()
+                    .skip(1)
+                    .take(1)
+                    .map(|h| h.0.as_str())
+                    .collect::<Vec<_>>(),
+                ["z"]
             );
         }
         assert_eq!(index.inner.doc_count.load(Ordering::Relaxed), 2);
