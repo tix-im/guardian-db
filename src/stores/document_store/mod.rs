@@ -223,55 +223,6 @@ impl DocumentStoreIndex {
     }
 }
 
-#[cfg(test)]
-mod mirror_refresh_tests {
-    use super::*;
-    use std::collections::HashSet;
-    use std::sync::atomic::Ordering;
-
-    #[test]
-    fn stale_refresh_does_not_override_local_changes() {
-        let index = DocumentStoreIndex::new();
-        index.insert("existing".into(), b"old".to_vec());
-        let generation = index.generation.load(Ordering::Relaxed);
-        index.insert("existing".into(), b"new".to_vec());
-        index.insert("added".into(), b"local".to_vec());
-        let mut delta = IndexDelta {
-            upserts: vec![("existing".into(), b"stale".to_vec(), [0; 32])],
-            removals: vec![],
-        };
-        index.apply_refresh(&mut delta, &HashSet::new(), generation);
-        assert!(delta.is_empty());
-        assert_eq!(index.get_value("existing"), Some(b"new".to_vec()));
-        assert_eq!(index.get_value("added"), Some(b"local".to_vec()));
-    }
-
-    #[test]
-    fn refresh_applies_unrelated_changes_and_respects_tombstones() {
-        let index = DocumentStoreIndex::new();
-        index.insert("deleted".into(), b"old".to_vec());
-        let generation = index.generation.load(Ordering::Relaxed);
-        index.remove("deleted");
-        index.insert("local".into(), b"local".to_vec());
-        let mut delta = IndexDelta {
-            upserts: vec![
-                ("deleted".into(), b"stale".to_vec(), [1; 32]),
-                ("remote".into(), b"remote".to_vec(), [2; 32]),
-            ],
-            removals: vec![],
-        };
-        index.apply_refresh(
-            &mut delta,
-            &HashSet::from(["deleted".into(), "remote".into()]),
-            generation,
-        );
-        assert_eq!(delta.keys(), vec!["remote"]);
-        assert_eq!(index.get_value("deleted"), None);
-        assert_eq!(index.get_value("local"), Some(b"local".to_vec()));
-        assert_eq!(index.get_value("remote"), Some(b"remote".to_vec()));
-    }
-}
-
 /// Brings the in-memory index in line with the current state of the iroh-docs
 /// document, incrementally: content is only fetched for keys whose content hash
 /// changed, and keys that are gone (deleted, empty, or unreadable) are removed.
@@ -1557,5 +1508,54 @@ pub fn default_store_opts_for_map(key_field: &str) -> CreateDocumentDBOptions {
         key_extractor: Arc::new(map_key_extractor(key_field.to_string())),
 
         item_factory: Arc::new(|| Value::Object(Map::new())),
+    }
+}
+
+#[cfg(test)]
+mod mirror_refresh_tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn stale_refresh_does_not_override_local_changes() {
+        let index = DocumentStoreIndex::new();
+        index.insert("existing".into(), b"old".to_vec());
+        let generation = index.generation.load(Ordering::Relaxed);
+        index.insert("existing".into(), b"new".to_vec());
+        index.insert("added".into(), b"local".to_vec());
+        let mut delta = IndexDelta {
+            upserts: vec![("existing".into(), b"stale".to_vec(), [0; 32])],
+            removals: vec![],
+        };
+        index.apply_refresh(&mut delta, &HashSet::new(), generation);
+        assert!(delta.is_empty());
+        assert_eq!(index.get_value("existing"), Some(b"new".to_vec()));
+        assert_eq!(index.get_value("added"), Some(b"local".to_vec()));
+    }
+
+    #[test]
+    fn refresh_applies_unrelated_changes_and_respects_tombstones() {
+        let index = DocumentStoreIndex::new();
+        index.insert("deleted".into(), b"old".to_vec());
+        let generation = index.generation.load(Ordering::Relaxed);
+        index.remove("deleted");
+        index.insert("local".into(), b"local".to_vec());
+        let mut delta = IndexDelta {
+            upserts: vec![
+                ("deleted".into(), b"stale".to_vec(), [1; 32]),
+                ("remote".into(), b"remote".to_vec(), [2; 32]),
+            ],
+            removals: vec![],
+        };
+        index.apply_refresh(
+            &mut delta,
+            &HashSet::from(["deleted".into(), "remote".into()]),
+            generation,
+        );
+        assert_eq!(delta.keys(), vec!["remote"]);
+        assert_eq!(index.get_value("deleted"), None);
+        assert_eq!(index.get_value("local"), Some(b"local".to_vec()));
+        assert_eq!(index.get_value("remote"), Some(b"remote".to_vec()));
     }
 }

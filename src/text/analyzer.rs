@@ -2887,11 +2887,9 @@ fn is_cons(w: &[u8], i: usize) -> bool {
     while start > 0 && w[start] == b'y' {
         start -= 1;
     }
-    let base = match w[start] {
-        b'a' | b'e' | b'i' | b'o' | b'u' => false,
-        _ => true,
-    };
-    base ^ ((i - start) % 2 != 0)
+    let base = !matches!(w[start], b'a' | b'e' | b'i' | b'o' | b'u');
+    // Each following `y` flips: it is a consonant only after a vowel.
+    base == (i - start).is_multiple_of(2)
 }
 
 /// Porter's measure *m* of the stem `w[..j]`.
@@ -3110,6 +3108,8 @@ pub fn porter_stem(word: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn unicode_boundaries_and_porter_safety() {
         let text = "hello\u{00a0}world\u{3000}‘cafe\u{301}’";
@@ -3119,7 +3119,6 @@ mod tests {
         assert_eq!(super::porter_stem("a\u{0fff}ing"), "a\u{0fff}ing");
         assert!(!super::porter_stem(&format!("a{}ing", "y".repeat(10000))).is_empty());
     }
-    use super::*;
 
     #[test]
     fn porter_stems_pg_documented_examples() {

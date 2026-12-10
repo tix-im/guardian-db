@@ -114,29 +114,6 @@ pub fn parse_query(input: &str, opts: &ParseOptions<'_>) -> Result<Option<FtsQue
     Ok(q)
 }
 
-#[cfg(test)]
-mod depth_tests {
-    use super::*;
-
-    #[test]
-    fn nesting_limit_covers_unary_groups_and_mixed_input() {
-        let opts = ParseOptions::new(TsConfig::Simple);
-        for input in [
-            format!("{}word", "NOT ".repeat(1000)),
-            format!("{}word", "+".repeat(1000)),
-            format!("{}word{}", "(".repeat(1000), ")".repeat(1000)),
-            format!(
-                "{}{}word{}",
-                "NOT ".repeat(40),
-                "(".repeat(40),
-                ")".repeat(40)
-            ),
-        ] {
-            assert_eq!(parse_query(&input, &opts).unwrap_err().sqlstate(), "42601");
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Lexer.
 // ---------------------------------------------------------------------------
@@ -716,5 +693,28 @@ fn lower(q: &FtsQuery, default_fields: &[(u32, f32)]) -> Plan {
         },
         FtsQuery::Not(inner) => negate(lower(inner, default_fields)),
         FtsQuery::Boost(inner, b) => Plan::Boost(Box::new(lower(inner, default_fields)), *b),
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    #[test]
+    fn nesting_limit_covers_unary_groups_and_mixed_input() {
+        let opts = ParseOptions::new(TsConfig::Simple);
+        for input in [
+            format!("{}word", "NOT ".repeat(1000)),
+            format!("{}word", "+".repeat(1000)),
+            format!("{}word{}", "(".repeat(1000), ")".repeat(1000)),
+            format!(
+                "{}{}word{}",
+                "NOT ".repeat(40),
+                "(".repeat(40),
+                ")".repeat(40)
+            ),
+        ] {
+            assert_eq!(parse_query(&input, &opts).unwrap_err().sqlstate(), "42601");
+        }
     }
 }

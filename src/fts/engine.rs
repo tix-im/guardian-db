@@ -1496,12 +1496,12 @@ impl Committer {
         let mut ops = ops.into_iter();
         while let Some((seq, op)) = ops.next() {
             writer.delete_term(Term::from_field_text(inner.rid_field, op.rid()));
-            if let Op::Upsert { rid, hash, doc } = &op {
-                if let Err(e) = writer.add_document(inner.to_tantivy(rid, *hash, doc)) {
-                    let mut pending = inner.pending.lock();
-                    pending.splice(0..0, std::iter::once((seq, op)).chain(ops));
-                    return Err(e.into());
-                }
+            if let Op::Upsert { rid, hash, doc } = &op
+                && let Err(e) = writer.add_document(inner.to_tantivy(rid, *hash, doc))
+            {
+                let mut pending = inner.pending.lock();
+                pending.splice(0..0, std::iter::once((seq, op)).chain(ops));
+                return Err(e.into());
             }
             inner.applied_seq.store(seq, Ordering::Release);
         }
