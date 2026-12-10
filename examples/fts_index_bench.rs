@@ -190,7 +190,7 @@ fn part_a_core(corpus: &Corpus, n: usize) {
     println!("-- Part A: index core (FtsIndex, no SQL, {n} docs) --");
     let config = TsConfig::English;
     let t = Instant::now();
-    let docs: Vec<FtsDoc> = corpus.docs[..n]
+    let mut docs: Vec<FtsDoc> = corpus.docs[..n]
         .iter()
         .map(|d| FtsDoc::from_texts(config, &[d]))
         .collect();
@@ -269,7 +269,8 @@ fn part_a_core(corpus: &Corpus, n: usize) {
     let probe = &plans[0].1;
     for i in 0..writes {
         let new_doc = FtsDoc::from_texts(config, &[&corpus.docs[(i * 7919) % n]]);
-        hashes[i] = new_doc.content_hash() ^ 0x9e37_79b9_7f4a_7c15;
+        docs[i] = new_doc;
+        hashes[i] = docs[i].content_hash();
         let t = Instant::now();
         index
             .reconcile(
@@ -279,7 +280,7 @@ fn part_a_core(corpus: &Corpus, n: usize) {
                 }),
                 &|_| false,
                 None,
-                |_| new_doc.clone(),
+                |rid| docs[rid.parse::<usize>().unwrap()].clone(),
             )
             .expect("reconcile");
         rec.push(ms(t));

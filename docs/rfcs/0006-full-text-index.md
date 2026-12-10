@@ -19,7 +19,8 @@ GuardianDB already had Postgres full-text search semantics in `src/sql/fts.rs` a
 3. **`GENERATED ALWAYS AS (…) STORED` was parsed and silently ignored.** A generated `tsv` column stayed NULL.
 4. **Native stores (document, kv, graph, vector) had no text search at all.**
 
-This RFC closes all four.
+This RFC closes the first three and adds native text search for document stores.
+Native text search for kv, graph, and vector stores remains follow-up work.
 
 ## 2. Scope boundaries
 

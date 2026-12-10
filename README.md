@@ -532,8 +532,10 @@ let hits = fts
     .await?;
 ```
 
-At 100k rows an indexed `@@` term query runs in tens of milliseconds end to end, against
-seconds for the sequential scan. Design, as-built record and benchmark:
+In the `MemoryStorage` benchmark at 100k rows, an indexed `@@` term query runs in tens
+of milliseconds end to end, against seconds for the sequential scan. On the GuardianDB
+backend at 10k rows, the same benchmark measured 89 ms indexed versus 264 ms scanning
+(median; see RFC §8.3). Design, as-built record and benchmark:
 [`docs/rfcs/0006-full-text-index.md`](docs/rfcs/0006-full-text-index.md); SQL coverage:
 [`docs/postgres-compat.md`](docs/postgres-compat.md).
 
