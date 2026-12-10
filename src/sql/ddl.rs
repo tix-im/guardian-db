@@ -9,7 +9,7 @@ use crate::sql::error::{Result, SqlError};
 use crate::sql::exec::Exec;
 use crate::sql::names::{ident_name, object_name_parts, split_schema_table};
 use crate::sql::result::ExecResult;
-use crate::sql::store::{Mutation, encode_row};
+use crate::sql::store::{Mutation, derive_row_id, encode_row};
 use sqlparser::ast::{
     AlterColumnOperation, AlterTableOperation, ColumnDef, ColumnOption, CreateExtension,
     CreateIndex, CreateTable, DropExtension, GeneratedExpressionMode, Statement, TableConstraint,
@@ -1481,11 +1481,31 @@ impl Exec {
             self.check_row_constraints(&table, &values)?;
             rewritten.push((rid.clone(), values));
         }
+        // Check the final set, rather than comparing each new row against the
+        // old indexes: conversions can make two formerly distinct keys equal.
+        let mut candidate = self.tables.get(q).unwrap().as_ref().clone();
+        candidate.meta = table.clone();
+        for rid in candidate.rows.keys().cloned().collect::<Vec<_>>() {
+            candidate.apply_delete(&rid);
+        }
+        for (rid, values) in &rewritten {
+            candidate.check_unique(values, None)?;
+            let new_id = derive_row_id(&table, values).unwrap_or_else(|| rid.clone());
+            candidate.apply_insert(new_id, values.clone());
+        }
         let loaded = std::sync::Arc::make_mut(self.tables.get_mut(q).unwrap());
         loaded.meta = table.clone();
         let collection = table.storage_collection.clone();
+        for (rid, _) in &rewritten {
+            loaded.apply_delete(rid);
+            self.mutations.lock().unwrap().push(Mutation::Delete {
+                collection: collection.clone(),
+                row_id: rid.clone(),
+            });
+        }
         for (rid, values) in rewritten {
-            loaded.apply_update(&rid, values.clone());
+            let rid = derive_row_id(&table, &values).unwrap_or(rid);
+            loaded.apply_insert(rid.clone(), values.clone());
             let version = loaded.version_of(&rid);
             let doc = encode_row(&table, &rid, &values, version);
             self.mutations.lock().unwrap().push(Mutation::Put {

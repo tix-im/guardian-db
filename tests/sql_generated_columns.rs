@@ -62,6 +62,26 @@ fn r(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
 
+#[tokio::test]
+async fn alter_type_rejects_duplicate_generated_unique_values() {
+    let mut s = session().await;
+    ok(
+        &mut s,
+        "CREATE TABLE t (a text, b text GENERATED ALWAYS AS (a::text) STORED UNIQUE)",
+    )
+    .await;
+    ok(&mut s, "INSERT INTO t (a) VALUES ('1'), ('01')").await;
+    assert_eq!(
+        err_code(&mut s, "ALTER TABLE t ALTER COLUMN a TYPE int").await,
+        "23505"
+    );
+    assert_eq!(
+        rows_text(&mut s, "SELECT a, b FROM t ORDER BY a").await,
+        vec![r(&["01", "01"]), r(&["1", "1"])]
+    );
+    ok(&mut s, "INSERT INTO t (a) VALUES ('hello')").await;
+}
+
 // ---------------------------------------------------------------------------
 // INSERT
 // ---------------------------------------------------------------------------
