@@ -508,14 +508,15 @@ impl FtsIndex {
             return Ok(out);
         }
 
-        let delta_len = {
+        let (delta_len, pending_len) = {
             let mut st = inner.search.write();
             let delta = Arc::make_mut(&mut st.delta);
             for (rid, e) in delta_entries {
                 delta.insert(rid, e);
             }
-            inner.pending.lock().extend(ops);
-            delta.len()
+            let mut pending = inner.pending.lock();
+            pending.extend(ops);
+            (delta.len(), pending.len())
         };
         if let Some(fp) = fingerprint
             && !excluded_any
@@ -523,7 +524,7 @@ impl FtsIndex {
             *inner.fingerprint.lock() = Some((fp, seq_now));
         }
         drop(rs);
-        if delta_len >= inner.opts.delta_commit_rows.max(1)
+        if delta_len.max(pending_len) >= inner.opts.delta_commit_rows.max(1)
             && !inner.commit_queued.swap(true, Ordering::AcqRel)
         {
             submit(inner, JobKind::Commit, None);
@@ -595,13 +596,16 @@ impl FtsIndex {
             Op::Upsert { doc, .. } => Some(doc.clone()),
             Op::Delete { .. } => None,
         };
-        let docs = rs
-            .known
-            .values()
-            .filter(|k| matches!(k, Known::Doc(_)))
-            .count() as u64;
-        inner.doc_count.store(docs, Ordering::Relaxed);
-        let delta_len = {
+        match (had_doc, matches!(known, Some(Known::Doc(_)))) {
+            (false, true) => {
+                inner.doc_count.fetch_add(1, Ordering::Relaxed);
+            }
+            (true, false) => {
+                inner.doc_count.fetch_sub(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        let (delta_len, pending_len) = {
             let mut st = inner.search.write();
             let delta = Arc::make_mut(&mut st.delta);
             delta.insert(
@@ -611,11 +615,12 @@ impl FtsIndex {
                     doc: entry_doc,
                 },
             );
-            inner.pending.lock().push((seq, op));
-            delta.len()
+            let mut pending = inner.pending.lock();
+            pending.push((seq, op));
+            (delta.len(), pending.len())
         };
         drop(rs);
-        if delta_len >= inner.opts.delta_commit_rows.max(1)
+        if delta_len.max(pending_len) >= inner.opts.delta_commit_rows.max(1)
             && !inner.commit_queued.swap(true, Ordering::AcqRel)
         {
             submit(inner, JobKind::Commit, None);
@@ -785,14 +790,14 @@ impl FtsSnapshot {
         }
         let query = self.inner.compile(plan);
         let searcher = &self.searcher;
-        // Shadowed committed docs can occupy at most |delta| slots; never ask
-        // for more than the committed doc count (TopDocs preallocates).
+        // Collect every matching committed document so equal-score hits at
+        // the cutoff are ordered by row id before truncation.
         let max_doc: usize = searcher
             .segment_readers()
             .iter()
             .map(|r| r.max_doc() as usize)
             .sum();
-        let limit = k.saturating_add(self.delta.len()).min(max_doc).max(1);
+        let limit = max_doc.max(1);
         let collector = TopDocs::with_limit(limit).order_by_score();
         let hits =
             searcher.search_with_statistics_provider(query.as_ref(), &collector, &self.stats)?;
@@ -1506,5 +1511,43 @@ mod correctness_tests {
                 .reconcile([], &|_| false, None, |_| unreachable!())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn equal_score_order_and_document_counts() {
+        let index = index();
+        for rid in ["z", "a"] {
+            index.upsert(rid, 1, Some(FtsDoc::single(vec![]))).unwrap();
+        }
+        for flushed in [false, true] {
+            if flushed {
+                index.flush().unwrap();
+            }
+            assert_eq!(index.top_k(&Plan::All, 1).unwrap()[0].0, "a");
+            let hits = index.top_k(&Plan::All, 2).unwrap();
+            assert_eq!(
+                hits.iter().map(|h| h.0.as_str()).collect::<Vec<_>>(),
+                ["a", "z"]
+            );
+        }
+        assert_eq!(index.inner.doc_count.load(Ordering::Relaxed), 2);
+        index.upsert("a", 2, None).unwrap();
+        index.remove("z").unwrap();
+        assert_eq!(index.inner.doc_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn repeated_updates_trigger_commit() {
+        let mut opts = FtsIndexOptions::new(vec!["text".into()], TsConfig::Simple, 1);
+        opts.delta_commit_rows = 4;
+        let index = FtsIndex::open(opts).unwrap();
+        for hash in 0..4 {
+            index
+                .upsert("a", hash, Some(FtsDoc::single(vec![])))
+                .unwrap();
+        }
+        committer_barrier();
+        assert!(index.inner.pending.lock().is_empty());
+        assert_eq!(index.stats().committed_docs, 1);
     }
 }
