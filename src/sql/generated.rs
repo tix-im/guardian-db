@@ -103,8 +103,9 @@ fn function_arg_count(f: &sqlparser::ast::Function) -> usize {
     }
 }
 
-/// Supported scalar builtins known to be independent of session state.
-/// Keep this allowlist aligned with `funcs::call_scalar`; unclassified
+/// Scalar builtins known to be independent of session state, drawn from
+/// `funcs::call_scalar` (including md5, whose evaluation is unsupported).
+/// Keep this allowlist aligned with that dispatch; unclassified
 /// functions must not silently become valid generation expressions.
 fn immutable_builtin(name: &str) -> bool {
     matches!(
@@ -120,6 +121,7 @@ fn immutable_builtin(name: &str) -> bool {
             | "ltrim"
             | "rtrim"
             | "reverse"
+            | "md5"
             | "substr"
             | "substring"
             | "replace"
@@ -145,6 +147,7 @@ fn immutable_builtin(name: &str) -> bool {
             | "array_length"
             | "array_to_string"
             | "cardinality"
+            | "pg_encoding_to_char"
             | "to_tsvector"
             | "to_tsquery"
             | "plainto_tsquery"
@@ -398,6 +401,9 @@ pub(crate) fn validate_generation_expr(
             }
             Expr::Function(func) => {
                 let name = function_name(func);
+                if let Some(err) = crate::sql::funcs::unsupported_fts_function(&name) {
+                    return Err(err);
+                }
                 if func.over.is_some() {
                     return Err(SqlError::WindowingError(
                         "window functions are not allowed in column generation expressions".into(),

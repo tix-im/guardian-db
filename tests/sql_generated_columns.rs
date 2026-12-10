@@ -116,6 +116,50 @@ async fn generated_qualified_names_functions_and_keyword_rename() {
 }
 
 #[tokio::test]
+async fn generated_known_builtins_preserve_named_unsupported_errors() {
+    let mut s = session().await;
+    // md5 is immutable and known to scalar dispatch, even though its execution
+    // is not implemented. Empty-table DDL must not call it or report 42883.
+    ok(
+        &mut s,
+        "CREATE TABLE hashes (a text, b text GENERATED ALWAYS AS (pg_catalog.md5(a)) STORED)",
+    )
+    .await;
+    let (code, message) = err_info(&mut s, "INSERT INTO hashes (a) VALUES ('fox')").await;
+    assert_eq!(code, "0A000");
+    assert!(message.contains("md5"), "{message}");
+    for expr in [
+        "setweight(to_tsvector('english', a), 'A')",
+        "pg_catalog.setweight(to_tsvector('english', a), 'A')",
+        "phraseto_tsquery(a)",
+        "websearch_to_tsquery('english', a)",
+    ] {
+        let (code, message) = err_info(
+            &mut s,
+            &format!(
+                "CREATE TABLE unsupported (a text, b text GENERATED ALWAYS AS ({expr}) STORED)"
+            ),
+        )
+        .await;
+        assert_eq!(code, "0A000", "{expr}: {message}");
+        let name = expr
+            .split('(')
+            .next()
+            .unwrap()
+            .trim_start_matches("pg_catalog.");
+        assert!(message.contains(name), "{expr}: {message}");
+    }
+    assert_eq!(
+        err_code(
+            &mut s,
+            "CREATE TABLE unknown_fn (a text, b text GENERATED ALWAYS AS (missing_fn(a)) STORED)"
+        )
+        .await,
+        "42883"
+    );
+}
+
+#[tokio::test]
 async fn generated_expressions_wait_for_before_row_triggers() {
     let mut s = session().await;
     ok(&mut s, "CREATE TABLE t (id int PRIMARY KEY, a int, b int GENERATED ALWAYS AS (10 / a) STORED CHECK (b > 0))").await;
