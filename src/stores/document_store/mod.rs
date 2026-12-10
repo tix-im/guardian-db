@@ -55,6 +55,7 @@ struct MirrorEntry {
 /// indexes can detect changes without comparing bytes.
 pub struct DocumentStoreIndex {
     index: Arc<RwLock<HashMap<String, MirrorEntry>>>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// What an incremental refresh changed in the mirror.
@@ -91,6 +92,7 @@ impl DocumentStoreIndex {
     pub fn new() -> Self {
         Self {
             index: Arc::new(RwLock::new(HashMap::new())),
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -132,12 +134,23 @@ impl DocumentStoreIndex {
     pub fn insert_hashed(&self, key: String, value: Vec<u8>, hash: ContentHash) {
         let mut guard = self.index.write();
         guard.insert(key, MirrorEntry { value, hash });
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Apply a refresh in one step: insert `delta.upserts`, then remove every
     /// key not in `present` (recording the removals in the delta).
-    fn apply_refresh(&self, delta: &mut IndexDelta, present: &std::collections::HashSet<String>) {
+    fn apply_refresh(
+        &self,
+        delta: &mut IndexDelta,
+        present: &std::collections::HashSet<String>,
+        generation: u64,
+    ) {
         let mut guard = self.index.write();
+        if self.generation.load(std::sync::atomic::Ordering::Relaxed) != generation {
+            delta.upserts.clear();
+            return;
+        }
         for (k, v, h) in &delta.upserts {
             guard.insert(
                 k.clone(),
@@ -154,16 +167,22 @@ impl DocumentStoreIndex {
             }
             keep
         });
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn remove(&self, key: &str) {
         let mut guard = self.index.write();
         guard.remove(key);
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn clear_all(&self) {
         let mut guard = self.index.write();
         guard.clear();
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn len(&self) -> usize {
@@ -174,6 +193,30 @@ impl DocumentStoreIndex {
     pub fn is_empty(&self) -> bool {
         let guard = self.index.read();
         guard.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod mirror_refresh_tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn stale_refresh_does_not_override_local_changes() {
+        let index = DocumentStoreIndex::new();
+        index.insert("existing".into(), b"old".to_vec());
+        let generation = index.generation.load(Ordering::Relaxed);
+        index.insert("existing".into(), b"new".to_vec());
+        index.insert("added".into(), b"local".to_vec());
+        let mut delta = IndexDelta {
+            upserts: vec![("existing".into(), b"stale".to_vec(), [0; 32])],
+            removals: vec![],
+        };
+        index.apply_refresh(&mut delta, &HashSet::new(), generation);
+        assert!(delta.is_empty());
+        assert_eq!(index.get_value("existing"), Some(b"new".to_vec()));
+        assert_eq!(index.get_value("added"), Some(b"local".to_vec()));
     }
 }
 
@@ -188,6 +231,16 @@ async fn refresh_doc_index(
     client: &Arc<IrohClient>,
     index: &Arc<DocumentStoreIndex>,
 ) -> Result<IndexDelta> {
+    let (before, generation) = {
+        let guard = index.index.read();
+        (
+            guard
+                .iter()
+                .map(|(k, v)| (k.clone(), v.hash))
+                .collect::<HashMap<_, _>>(),
+            index.generation.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    };
     let entries = docs.live_records(doc).await?;
 
     let mut delta = IndexDelta::default();
@@ -195,7 +248,7 @@ async fn refresh_doc_index(
 
     for (key, entry) in entries {
         let hash = *entry.content_hash().as_bytes();
-        if index.hash_of(&key) == Some(hash) {
+        if before.get(&key) == Some(&hash) {
             present.insert(key);
             continue;
         }
@@ -212,7 +265,7 @@ async fn refresh_doc_index(
         }
     }
 
-    index.apply_refresh(&mut delta, &present);
+    index.apply_refresh(&mut delta, &present, generation);
 
     debug!(
         entries = present.len(),
@@ -374,6 +427,7 @@ impl Store for GuardianDBDocumentStore {
     fn index(&self) -> Box<dyn crate::traits::StoreIndex<Error = GuardianError> + Send + Sync> {
         Box::new(DocumentStoreIndex {
             index: self.index.index.clone(),
+            generation: self.index.generation.clone(),
         })
     }
 
@@ -1267,9 +1321,9 @@ impl GuardianDBDocumentStore {
 
             // Update the local index immediately (stored form).
             self.index.insert(key.clone(), stored);
+            feed_text(&self.text, vec![key.clone()]).await;
         }
 
-        feed_text(&self.text, to_add.iter().map(|(k, _)| k.clone()).collect()).await;
         debug!("PUTALL {} documents via iroh-docs", to_add.len());
 
         // Return an Operation representing the batch.

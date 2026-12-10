@@ -58,9 +58,6 @@ use tracing::{debug, warn};
 /// How often dirty indexes are committed in the background.
 pub const COMMIT_DEBOUNCE: Duration = Duration::from_millis(500);
 
-/// Key batches larger than this are indexed on the blocking pool.
-const INLINE_SYNC_MAX: usize = 32;
-
 /// Longest snippet fragment, in characters.
 const SNIPPET_MAX_CHARS: usize = 160;
 
@@ -620,10 +617,6 @@ impl StoreTextIndexer {
         if keys.is_empty() || self.indexes.read().is_empty() {
             return;
         }
-        if keys.len() <= INLINE_SYNC_MAX {
-            self.sync_keys_blocking(&keys);
-            return;
-        }
         let me = self.clone();
         if let Err(e) = tokio::task::spawn_blocking(move || me.sync_keys_blocking(&keys)).await {
             warn!(error = %e, "fts: background indexing task failed");
@@ -658,17 +651,24 @@ impl StoreTextIndexer {
                 }
                 let engines: Vec<Arc<FtsIndex>> =
                     me.snapshot().iter().map(|i| i.engine.fts.clone()).collect();
-                drop(me);
                 let r = tokio::task::spawn_blocking(move || {
+                    let mut failed = false;
                     for fts in engines {
                         if let Err(e) = fts.flush() {
                             debug!(error = %e, "fts: debounced commit failed");
+                            failed = true;
                         }
                     }
+                    failed
                 })
                 .await;
-                if let Err(e) = r {
-                    warn!(error = %e, "fts: debounced commit task failed");
+                match r {
+                    Ok(false) => {}
+                    Ok(true) => me.dirty.store(true, Ordering::Release),
+                    Err(e) => {
+                        warn!(error = %e, "fts: debounced commit task failed");
+                        me.dirty.store(true, Ordering::Release);
+                    }
                 }
             }
         });
@@ -682,6 +682,9 @@ impl StoreTextIndexer {
         let (config, pointers, hash) = TextIndex::plan_spec(&spec)?;
         let dir = self.dir_for(&spec);
         let _admin = self.admin.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(GuardianError::Store("store is closed".into()));
+        }
         let existing = self.indexes.read().get(&spec.name).cloned();
         if let Some(old) = existing {
             if old.engine.spec_hash == hash && old.engine.dir == dir {
