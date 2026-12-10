@@ -48,6 +48,8 @@ impl Exec {
                 ));
             }
         };
+        #[cfg(feature = "fts-index")]
+        let _fts_scores = self.fts_bind_scores(select, query.order_by.as_ref())?;
         if select.from.len() != 1 || !select.from[0].joins.is_empty() {
             return Err(SqlError::FeatureNotSupported(
                 "FOR UPDATE/SHARE on joins is not supported".into(),
@@ -123,6 +125,8 @@ impl Exec {
                 }
             }
         }
+        #[cfg(feature = "fts-index")]
+        drop(_fts_scores);
         if matches!(policy, WaitPolicy::SkipLocked) {
             self.for_update_filter = Some((q, allow));
         }

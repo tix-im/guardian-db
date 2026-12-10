@@ -202,12 +202,12 @@ fn column_ref(e: &Expr) -> Option<(Option<String>, String)> {
     }
 }
 
-/// Quote an identifier only when PostgreSQL would.
+/// Quote identifiers when needed to round-trip through SQL.
 fn quote_ident(name: &str) -> String {
     let mut chars = name.chars();
     let plain = matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-    if plain {
+    if plain && !sqlparser::keywords::ALL_KEYWORDS.contains(&name.to_ascii_uppercase().as_str()) {
         name.to_string()
     } else {
         format!("\"{}\"", name.replace('"', "\"\""))
@@ -402,15 +402,13 @@ pub(crate) fn spec_for(catalog: &Catalog, table: &Table, idx: &Index) -> Option<
             h.update(b"expr");
             // Canonical expression with the column replaced by its ordinal.
             h.update(format!("to_tsvector('{}', ${})", tsv.config.name(), col.ordinal).as_bytes());
-            // Dictionaries change what to_tsvector produces: content only,
-            // order-independent, names excluded.
-            let mut dicts: Vec<String> = catalog
+            // Dictionary evaluation is order-sensitive; hash in that same order.
+            let dicts: Vec<String> = catalog
                 .ts_dictionaries()
                 .map(|d| {
                     serde_json::to_string(&(&d.synonyms, &d.thesaurus_entries)).unwrap_or_default()
                 })
                 .collect();
-            dicts.sort();
             for d in dicts {
                 h.update(&(d.len() as u64).to_le_bytes());
                 h.update(d.as_bytes());
@@ -1022,10 +1020,7 @@ fn row_constant(e: &Expr) -> bool {
         Expr::Cast { expr, .. } => row_constant(expr),
         Expr::BinaryOp { left, right, .. } => row_constant(left) && row_constant(right),
         Expr::Function(f) => {
-            if f.over.is_some()
-                || f.filter.is_some()
-                || crate::sql::funcs::is_aggregate(&function_dispatch_name(&f.name))
-            {
+            if f.over.is_some() || f.filter.is_some() || !immutable_call(f) {
                 return false;
             }
             match plain_args(&f.args) {
@@ -1035,6 +1030,42 @@ fn row_constant(e: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// Fail closed for unclassified functions, including UDFs whose names may
+/// shadow builtins. Text search's implicit configuration is session-dependent.
+fn immutable_call(f: &sqlparser::ast::Function) -> bool {
+    let name = function_dispatch_name(&f.name);
+    let Some(args) = plain_args(&f.args) else {
+        return false;
+    };
+    match name.as_str() {
+        "to_tsquery" | "plainto_tsquery" | "to_tsvector" => args.len() == 2,
+        _ => false,
+    }
+}
+
+fn safe_topk_filter(e: &Expr) -> bool {
+    let mut safe = true;
+    crate::sql::select::walk_expr(e, &mut |node| {
+        if let Expr::Function(f) = node {
+            let name = function_dispatch_name(&f.name);
+            if f.over.is_some()
+                || f.filter.is_some()
+                || !(immutable_call(f)
+                    || matches!(name.as_str(), "guardian_fts_match" | "guardian_fts_score"))
+            {
+                safe = false;
+            }
+        }
+        if matches!(
+            node,
+            Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. }
+        ) {
+            safe = false;
+        }
+    });
+    safe
 }
 
 fn conjuncts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
@@ -1456,6 +1487,18 @@ impl Exec {
         if crate::sql::select::select_has_aggregate(select)
             || select.distinct.is_some()
             || select.having.is_some()
+            || select
+                .selection
+                .as_ref()
+                .is_some_and(|e| !safe_topk_filter(e))
+            || select.projection.iter().any(|item| match item {
+                SelectItem::UnnamedExpr(e)
+                | SelectItem::ExprWithAlias { expr: e, .. }
+                | SelectItem::ExprWithAliases { expr: e, .. } => {
+                    crate::sql::select::expr_has_window(e)
+                }
+                _ => false,
+            })
             || !matches!(&select.group_by, GroupByExpr::Expressions(e, _) if e.is_empty())
         {
             return None;
@@ -1464,6 +1507,12 @@ impl Exec {
             Some(OrderByKind::Expressions(exprs)) if !exprs.is_empty() => exprs,
             _ => return None,
         };
+        if exprs
+            .iter()
+            .any(|e| crate::sql::select::expr_has_window(&e.expr))
+        {
+            return None;
+        }
         let first = &exprs[0];
         if first.options.asc.unwrap_or(true) {
             return None;

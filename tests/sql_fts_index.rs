@@ -59,6 +59,81 @@ async fn reindex_unicode_names_and_empty_schema() {
     );
 }
 
+#[tokio::test]
+async fn planner_preserves_keyword_windows_volatile_and_locks() {
+    let db = db();
+    let mut s = session(&db);
+    ok(
+        &mut s,
+        "CREATE TABLE kw (id int PRIMARY KEY, \"select\" text)",
+    )
+    .await;
+    ok(
+        &mut s,
+        "CREATE INDEX kw_idx ON kw USING gin (to_tsvector('simple', \"select\"))",
+    )
+    .await;
+    ok(
+        &mut s,
+        "INSERT INTO kw VALUES (1, 'fox'), (2, 'fox fox'), (3, 'dog')",
+    )
+    .await;
+    let query = "SELECT id FROM kw WHERE to_tsvector('simple', \"select\") @@ to_tsquery('simple', 'fox') ORDER BY id";
+    assert_eq!(same(&mut s, query).await.len(), 2);
+    assert!(uses(
+        &explain(&mut s, query).await,
+        "Fts Index Scan using kw_idx"
+    ));
+
+    let window = "SELECT id, count(*) OVER () FROM kw WHERE guardian_fts_match(to_tsvector('simple', \"select\"), 'fox') ORDER BY guardian_fts_score(to_tsvector('simple', \"select\"), 'fox') DESC LIMIT 1";
+    assert_eq!(same(&mut s, window).await[0][1], "2");
+    assert!(!uses(&explain(&mut s, window).await, "Fts Top-K Scan"));
+    let volatile = "SELECT id FROM kw WHERE guardian_fts_match(to_tsvector('simple', \"select\"), 'fox') AND gen_random_uuid() IS NOT NULL ORDER BY guardian_fts_score(to_tsvector('simple', \"select\"), 'fox') DESC LIMIT 1";
+    assert!(!uses(&explain(&mut s, volatile).await, "Fts Top-K Scan"));
+    let volatile_query = "SELECT id FROM kw WHERE guardian_fts_match(to_tsvector('simple', \"select\"), gen_random_uuid()::text)";
+    assert!(!uses(
+        &explain(&mut s, volatile_query).await,
+        "Fts Index Scan"
+    ));
+    assert_eq!(col(&mut s, "SELECT id FROM kw WHERE guardian_fts_score(to_tsvector('simple', \"select\"), 'fox') > 0 ORDER BY id FOR UPDATE").await, vec!["1", "2"]);
+}
+
+#[tokio::test]
+async fn reordered_thesauri_rebuild_expression_index() {
+    let db = db();
+    let mut s = session(&db);
+    ok(
+        &mut s,
+        "CREATE TEXT SEARCH DICTIONARY first (TEMPLATE = thesaurus, THESAURUS = 'fox:wolf')",
+    )
+    .await;
+    ok(
+        &mut s,
+        "CREATE TEXT SEARCH DICTIONARY second (TEMPLATE = thesaurus, THESAURUS = 'wolf:bear')",
+    )
+    .await;
+    ok(
+        &mut s,
+        "CREATE TABLE dict_docs (id int PRIMARY KEY, body text)",
+    )
+    .await;
+    ok(
+        &mut s,
+        "CREATE INDEX dict_idx ON dict_docs USING gin (to_tsvector('simple', body))",
+    )
+    .await;
+    ok(&mut s, "INSERT INTO dict_docs VALUES (1, 'fox')").await;
+    let q = "SELECT id FROM dict_docs WHERE to_tsvector('simple', body) @@ to_tsquery('simple', 'bear')";
+    assert_eq!(same(&mut s, q).await.len(), 1);
+    ok(&mut s, "DROP TEXT SEARCH DICTIONARY first").await;
+    ok(
+        &mut s,
+        "CREATE TEXT SEARCH DICTIONARY first (TEMPLATE = thesaurus, THESAURUS = 'fox:wolf')",
+    )
+    .await;
+    assert!(same(&mut s, q).await.is_empty());
+}
+
 /// All rows rendered as text (NULL → "NULL").
 async fn rows(s: &mut Session<MemoryStorage>, sql: &str) -> Vec<Vec<String>> {
     match ok(s, sql).await.pop() {
