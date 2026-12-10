@@ -783,6 +783,16 @@ impl Exec {
                 }
             }
         }
+        // Full-text index functions (RFC 0006) need the call site:
+        // `guardian_fts_score` is bound per call text to a statistics
+        // snapshot, and both default their configuration from the target
+        // expression (`to_tsvector('english', col)`).
+        #[cfg(feature = "fts-index")]
+        match name.as_str() {
+            "guardian_fts_score" => return self.fts_score_call(func, &args),
+            "guardian_fts_match" => return self.fts_match_call(func, &args),
+            _ => {}
+        }
         if let Some(result) = self.advisory_call(&name, &args) {
             return Ok(result);
         }

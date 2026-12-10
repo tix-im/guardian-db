@@ -247,7 +247,13 @@ pub async fn open_sql_with(
 ) -> GuardianResult<Arc<Database<GuardianRelationalStorage>>> {
     let docs = db.docs(name, None).await?;
     let storage = Arc::new(GuardianRelationalStorage::new(docs).with_consistency(consistency));
-    Ok(Arc::new(Database::new(storage, name.to_string())))
+    let database = Database::new(storage, name.to_string());
+    // Derived indexes (ANN snapshots, full-text indexes) persist next to
+    // the node's data; an in-memory node rebuilds them per process.
+    if let Some(dir) = db.base().directory() {
+        database.set_index_dir(dir.join("sql-index"));
+    }
+    Ok(Arc::new(database))
 }
 
 #[cfg(test)]

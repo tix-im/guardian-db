@@ -27,6 +27,10 @@ mod exec;
 pub mod ext;
 mod fk;
 mod fts;
+/// SQL integration of the tantivy full-text index — RFC 0006. Enabled by
+/// the `fts-index` feature.
+#[cfg(feature = "fts-index")]
+pub mod fts_index;
 mod funcs;
 mod generated;
 pub mod lock;

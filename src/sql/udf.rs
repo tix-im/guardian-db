@@ -1019,6 +1019,12 @@ fn new_sub_exec(exec: &Exec, params: Vec<SqlValue>) -> Exec {
     {
         sub.ann = exec.ann.clone();
     }
+    // …and full-text scans (same transaction-private rows).
+    #[cfg(feature = "fts-index")]
+    {
+        sub.fts = exec.fts.clone();
+        sub.fts_txn = exec.fts_txn.clone();
+    }
     // Copy CTE entries so trigger bodies can access transition tables
     // (REFERENCING NEW TABLE / OLD TABLE) injected by the firing engine.
     sub.cte = exec.cte.clone();

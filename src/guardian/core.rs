@@ -304,6 +304,16 @@ impl EventPermissionDenied {
 }
 
 impl GuardianDB {
+    /// The node's data directory, or `None` for the in-memory default
+    /// (`./GuardianDB/in-memory`, used when no directory was configured).
+    pub fn directory(&self) -> Option<&Path> {
+        if self.directory.as_path() == Path::new("./GuardianDB/in-memory") {
+            None
+        } else {
+            Some(self.directory.as_path())
+        }
+    }
+
     /// High-level constructor that sets up the Keystore and the Identity.
     pub async fn new(
         client_config: Option<ClientConfig>,

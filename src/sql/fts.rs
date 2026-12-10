@@ -66,7 +66,7 @@ pub fn to_tsvector(config: TsConfig, text: &str) -> Vec<TsLexeme> {
 /// Expand the tsvector with synonyms and thesaurus entries from registered
 /// dictionaries.  Thesaurus phrase matching runs first (phrase → canonical),
 /// then per-lexeme synonym expansion.
-fn apply_synonyms(
+pub(crate) fn apply_synonyms(
     dicts: &[&TsDictionaryDef],
     config: TsConfig,
     lexemes: Vec<TsLexeme>,

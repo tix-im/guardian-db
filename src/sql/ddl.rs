@@ -120,6 +120,7 @@ impl Exec {
                 method: "btree".into(),
                 opclasses: Vec::new(),
                 with_options: Vec::new(),
+                expression: None,
             })?;
         }
         // Create unique indexes.
@@ -141,6 +142,7 @@ impl Exec {
                 method: "btree".into(),
                 opclasses: Vec::new(),
                 with_options: Vec::new(),
+                expression: None,
             })?;
         }
 
@@ -462,16 +464,36 @@ impl Exec {
             .catalog
             .resolve_table_name(schema.as_deref(), &table)
             .ok_or_else(|| SqlError::UndefinedTable(table.clone()))?;
-        let columns: Result<Vec<String>> = ci.columns.iter().map(index_column_name).collect();
-        let columns = columns?;
         // `USING <method>`: lower-cased method name; absent means btree.
         let method = ci
             .using
             .as_ref()
             .map(|u| u.to_string().to_ascii_lowercase())
             .unwrap_or_else(|| "btree".into());
+        // Full-text gin index (RFC 0006): a tsvector column or
+        // `to_tsvector('<config>', <text column>)`. Built lazily by the
+        // engine-level runtime; gin over any other type keeps the ordered
+        // btree semantics below.
+        #[cfg(feature = "fts-index")]
+        let fts_def = if method == "gin" {
+            let table = self.catalog.require_table(&q)?.clone();
+            crate::sql::fts_index::validate_gin(ci, &table)?
+        } else {
+            None
+        };
+        #[cfg(not(feature = "fts-index"))]
+        let fts_def: Option<FtsGinDefStub> = None;
+        let (columns, expression) = match &fts_def {
+            Some(def) => (vec![def.column.clone()], def.expression.clone()),
+            None => {
+                let columns: Result<Vec<String>> =
+                    ci.columns.iter().map(index_column_name).collect();
+                (columns?, None)
+            }
+        };
         let name = match &ci.name {
             Some(n) => split_schema_table(n).1,
+            None if expression.is_some() => format!("{}_to_tsvector_idx", q.name),
             None => format!("{}_{}_idx", q.name, columns.join("_")),
         };
         let exists = self
@@ -487,7 +509,9 @@ impl Exec {
         // ANN access method (RFC 0005): validated here, built lazily by the
         // engine-level runtime on first use. Every other method keeps the
         // engine's ordered-btree semantics unchanged.
-        let (opclasses, with_options) = if method == "hnsw" {
+        let (opclasses, with_options) = if fts_def.is_some() {
+            (vec!["tsvector_ops".to_string()], Vec::new())
+        } else if method == "hnsw" {
             #[cfg(feature = "vector-index")]
             {
                 self.validate_hnsw_index(ci, &q, &columns)?
@@ -529,6 +553,7 @@ impl Exec {
             method,
             opclasses,
             with_options,
+            expression,
         })?;
         // Unique index: validate existing rows do not already violate it.
         if ci.unique
@@ -930,6 +955,7 @@ impl Exec {
                 if let Some(loaded) = self.tables.get_mut(q) {
                     let loaded = std::sync::Arc::make_mut(loaded);
                     loaded.rows.clear();
+                    loaded.invalidate_fingerprint();
                     loaded.rebuild_indexes();
                 }
 
@@ -1165,43 +1191,23 @@ impl Exec {
                     | sqlparser::ast::RenameTableNameKind::To(n) => n,
                 };
                 let (_s, new_name) = split_schema_table(object_name);
+                // Every index survives a rename unchanged — oid, name,
+                // method, opclasses, expression — only its table moves
+                // (PostgreSQL semantics). Re-creating only the PK/unique
+                // indexes used to drop secondary, gin and hnsw indexes.
+                let indexes: Vec<Index> = self
+                    .catalog
+                    .indexes_for_table(&q.schema, &q.name)
+                    .into_iter()
+                    .cloned()
+                    .collect();
                 let mut table = self.catalog.drop_table_qualified(q)?;
                 // Preserve storage + indexes by re-inserting under the new name.
                 table.name = new_name.clone();
-                let new_q = QualifiedName::new(q.schema.clone(), new_name.clone());
-                let cols = table.pk_columns();
-                let pk = table.primary_key.clone();
-                let uniques = table.uniques.clone();
                 self.catalog.insert_table(table)?;
-                if let Some(pk) = pk {
-                    let oid = self.catalog.allocate_oid();
-                    let _ = self.catalog.insert_index(Index {
-                        oid,
-                        name: pk.name,
-                        schema: new_q.schema.clone(),
-                        table: new_name.clone(),
-                        columns: cols,
-                        unique: true,
-                        primary: true,
-                        method: "btree".into(),
-                        opclasses: Vec::new(),
-                        with_options: Vec::new(),
-                    });
-                }
-                for u in uniques {
-                    let oid = self.catalog.allocate_oid();
-                    let _ = self.catalog.insert_index(Index {
-                        oid,
-                        name: format!("{new_name}_{}_key", u.columns.join("_")),
-                        schema: new_q.schema.clone(),
-                        table: new_name.clone(),
-                        columns: u.columns,
-                        unique: true,
-                        primary: false,
-                        method: "btree".into(),
-                        opclasses: Vec::new(),
-                        with_options: Vec::new(),
-                    });
+                for mut idx in indexes {
+                    idx.table = new_name.clone();
+                    let _ = self.catalog.insert_index(idx);
                 }
             }
             AlterTableOperation::AddConstraint { constraint, .. } => {
@@ -1246,6 +1252,7 @@ impl Exec {
                         method: "btree".into(),
                         opclasses: Vec::new(),
                         with_options: Vec::new(),
+                        expression: None,
                     });
                 }
                 for u in uniques {
@@ -1266,6 +1273,7 @@ impl Exec {
                         method: "btree".into(),
                         opclasses: Vec::new(),
                         with_options: Vec::new(),
+                        expression: None,
                     });
                 }
             }
@@ -1537,6 +1545,11 @@ impl Exec {
                         *c = new.to_string();
                     }
                 }
+                // Expression indexes (RFC 0006) name the column in their
+                // key expression too.
+                if let Some(text) = &idx.expression {
+                    idx.expression = Some(crate::sql::generated::rename_in_expr(text, old, new)?);
+                }
                 // Re-insert (drop + insert) to update.
                 let _ = self.catalog.drop_index(Some(&q.schema), &iname, true);
                 let _ = self.catalog.insert_index(idx);
@@ -1548,6 +1561,7 @@ impl Exec {
             let collection = loaded.meta.storage_collection.clone();
             let table_meta = self.catalog.require_table(q)?.clone();
             let mut renamed_rows = Vec::new();
+            loaded.invalidate_fingerprint();
             for (rid, values) in loaded.rows.iter_mut() {
                 if let Some(v) = values.remove(old) {
                     values.insert(new.to_string(), v);
@@ -1632,6 +1646,14 @@ fn index_with_option(expr: &sqlparser::ast::Expr) -> Result<(String, String)> {
     Err(SqlError::Syntax(format!(
         "invalid index storage parameter: {expr}"
     )))
+}
+
+/// Stand-in for `fts_index::FtsGinDef` without the `fts-index` feature (the
+/// full-text branch of `exec_create_index` is then never taken).
+#[cfg(not(feature = "fts-index"))]
+struct FtsGinDefStub {
+    column: String,
+    expression: Option<String>,
 }
 
 /// Extract a column name from an index column (must be a plain identifier).

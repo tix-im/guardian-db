@@ -60,6 +60,20 @@ impl LoadedTable {
                 rows.insert(id, values);
             }
         }
+        // ANN (hnsw) and full-text (gin over tsvector / to_tsvector)
+        // indexes are not ordered-btree structures: they live in the
+        // engine-level `AnnRuntime` / `FtsRuntime` (RFC 0005 / 0006), never
+        // as a per-statement `SecondaryIndex`. Materializing them here would
+        // both waste the build and wrongly offer them to equality-lookup
+        // planning. Expression indexes are never btrees over their column.
+        let derived = |m: &Index| -> bool {
+            #[cfg(feature = "fts-index")]
+            let fts = crate::sql::fts_index::is_fts_index(m, &meta);
+            #[cfg(not(feature = "fts-index"))]
+            let fts = false;
+            m.method == "hnsw" || m.expression.is_some() || fts
+        };
+        let index_defs: Vec<Index> = index_defs.into_iter().filter(|m| !derived(m)).collect();
         let mut table = LoadedTable {
             meta,
             rows,
@@ -67,12 +81,6 @@ impl LoadedTable {
             fingerprint: OnceLock::new(),
             indexes: index_defs
                 .into_iter()
-                // ANN (hnsw) indexes are not ordered-btree structures: they
-                // live in the engine-level `AnnRuntime` (RFC 0005), never as
-                // a per-statement `SecondaryIndex`. Materializing them here
-                // would both waste the build and wrongly offer them to
-                // equality-lookup planning.
-                .filter(|m| m.method != "hnsw")
                 .map(|m| LoadedIndex {
                     data: SecondaryIndex::new(m.unique),
                     meta: m,
@@ -214,7 +222,10 @@ impl LoadedTable {
         })
     }
 
-    fn invalidate_fingerprint(&mut self) {
+    /// Reset the memoized fingerprint. Every mutator of `rows` must call
+    /// it (the `apply_*` methods do); code that edits `rows` directly calls
+    /// it explicitly.
+    pub(crate) fn invalidate_fingerprint(&mut self) {
         self.fingerprint.take();
     }
 }

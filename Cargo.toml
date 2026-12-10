@@ -330,6 +330,11 @@ path = "tests/sql_fts.rs"
 required-features = ["sql"]
 
 [[test]]
+name = "sql_fts_index"
+path = "tests/sql_fts_index.rs"
+required-features = ["sql", "fts-index"]
+
+[[test]]
 name = "sql_generated_columns"
 path = "tests/sql_generated_columns.rs"
 required-features = ["sql"]

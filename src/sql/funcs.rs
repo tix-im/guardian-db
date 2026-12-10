@@ -251,6 +251,25 @@ pub fn call_scalar(exec: &Exec, name: &str, args: Vec<SqlValue>) -> Result<SqlVa
         "numnode" => crate::sql::fts::fn_numnode(&args)?,
         "strip" => crate::sql::fts::fn_strip(&args)?,
         "ts_headline" => crate::sql::fts::fn_ts_headline(exec, &args)?,
+        // GuardianDB full-text extras (RFC 0006). Reached here only without
+        // a call site (the evaluator routes them first) or without the
+        // feature — always a *named* rejection, never 42883.
+        #[cfg(feature = "fts-index")]
+        "guardian_fts_match" => crate::sql::fts_index::fn_guardian_fts_match(exec, &args)?,
+        #[cfg(feature = "fts-index")]
+        "guardian_fts_score" => {
+            return Err(SqlError::FeatureNotSupported(
+                "guardian_fts_score is only valid as an expression of a single-table query \
+                 over a full-text (gin) index"
+                    .into(),
+            ));
+        }
+        #[cfg(not(feature = "fts-index"))]
+        "guardian_fts_match" | "guardian_fts_score" => {
+            return Err(SqlError::FeatureNotSupported(format!(
+                "function {name} requires the `fts-index` build feature"
+            )));
+        }
         // Out-of-subset FTS constructs stay *named*-unsupported: these are
         // PostgreSQL core functions, so "does not exist" (42883) would be
         // untruthful — and 42883 is sidecar-routable, which would silently

@@ -259,6 +259,30 @@ impl AnnRuntime {
     }
 }
 
+impl AnnRuntime {
+    /// Save every dirty index snapshot now (best effort; no-op without a
+    /// snapshot directory). Used by `Database::close`.
+    pub fn persist(&self) {
+        let Some(dir) = self.snapshot_dir.read().clone() else {
+            return;
+        };
+        let slots: Vec<(u32, Arc<Mutex<HnswIndexState>>)> = self
+            .slots
+            .lock()
+            .iter()
+            .map(|(oid, s)| (*oid, s.clone()))
+            .collect();
+        for (oid, slot) in slots {
+            let mut state = slot.lock();
+            if state.dirty > 0
+                && let Err(e) = state.save_snapshot(&dir, &Self::snapshot_base(oid))
+            {
+                tracing::warn!(oid, error = %e, "hnsw: snapshot save failed");
+            }
+        }
+    }
+}
+
 impl Drop for AnnRuntime {
     /// Graceful-shutdown snapshot (§6.1): persist every dirty index so an
     /// orderly process exit loses no build work. Best-effort by design.

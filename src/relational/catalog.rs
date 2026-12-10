@@ -508,6 +508,12 @@ pub struct Index {
     /// normalized to lower-case keys.
     #[serde(default)]
     pub with_options: Vec<(String, String)>,
+    /// Canonical key expression of an expression index (RFC 0006: only
+    /// `to_tsvector('<config>'::regconfig, <column>)` under `USING gin`).
+    /// `columns` still names the referenced column, so dropping it cascades.
+    /// `serde(default)` keeps older catalogs loading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

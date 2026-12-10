@@ -28,6 +28,11 @@ pub struct Database<S: RelationalStorage> {
     /// reconciled against each statement's freshly loaded table view.
     #[cfg(feature = "vector-index")]
     ann: Arc<crate::sql::ann::AnnRuntime>,
+    /// Cross-statement full-text index runtime (RFC 0006): tantivy indexes
+    /// for `gin` over tsvector / `to_tsvector(...)`, reconciled against each
+    /// statement's table view like the ANN runtime.
+    #[cfg(feature = "fts-index")]
+    fts: Arc<crate::sql::fts_index::FtsRuntime>,
     /// Decoded-table cache: the engine's local-first model reloads and
     /// decodes a whole table view per statement. When the backend reports a
     /// per-collection change counter ([`RelationalStorage::generation`]),
@@ -55,6 +60,8 @@ impl<S: RelationalStorage> Database<S> {
             change_listeners: std::sync::RwLock::new(Vec::new()),
             #[cfg(feature = "vector-index")]
             ann: Arc::new(crate::sql::ann::AnnRuntime::new()),
+            #[cfg(feature = "fts-index")]
+            fts: Arc::new(crate::sql::fts_index::FtsRuntime::new()),
             table_cache: std::sync::RwLock::new(HashMap::new()),
         }
     }
@@ -231,12 +238,43 @@ impl<S: RelationalStorage> Database<S> {
         }
     }
 
-    /// Enable persistent ANN index snapshots (RFC 0005 §6.1) under
-    /// `dir/<database-name>/`. Without this, ANN indexes rebuild from rows on
-    /// first use each process — always correct, only slower to start.
+    /// Persist derived indexes under `dir/<database-name>/`: ANN snapshots
+    /// (RFC 0005 §6.1) and on-disk full-text indexes in `fts/` (RFC 0006).
+    /// Without a directory both rebuild from rows on first use each process
+    /// — always correct, only slower to start.
+    #[cfg_attr(
+        not(any(feature = "vector-index", feature = "fts-index")),
+        allow(unused_variables)
+    )]
+    pub fn set_index_dir(&self, dir: impl Into<std::path::PathBuf>) {
+        let base = dir.into().join(&self.name);
+        #[cfg(feature = "vector-index")]
+        self.ann.set_snapshot_dir(Some(base.clone()));
+        #[cfg(feature = "fts-index")]
+        self.fts.set_dir(Some(base.join("fts")));
+    }
+
+    /// Alias of [`Database::set_index_dir`] (kept for RFC 0005 callers).
     #[cfg(feature = "vector-index")]
     pub fn set_ann_snapshot_dir(&self, dir: impl Into<std::path::PathBuf>) {
-        self.ann.set_snapshot_dir(Some(dir.into().join(&self.name)));
+        self.set_index_dir(dir);
+    }
+
+    /// Flush derived index state: commit pending full-text index changes
+    /// and close the indexes, and save dirty ANN snapshots. Call before
+    /// shutting down so the next process reuses the work. The database
+    /// stays usable (indexes reopen on demand).
+    pub fn close(&self) {
+        #[cfg(feature = "fts-index")]
+        self.fts.close_all();
+        #[cfg(feature = "vector-index")]
+        self.ann.persist();
+    }
+
+    /// The shared full-text index runtime (RFC 0006).
+    #[cfg(feature = "fts-index")]
+    pub fn fts(&self) -> &Arc<crate::sql::fts_index::FtsRuntime> {
+        &self.fts
     }
 
     /// The shared ANN runtime (RFC 0005).
@@ -441,6 +479,7 @@ impl<S: RelationalStorage> Session<S> {
             AlterExtension(crate::sql::ext::alter::AlterExtension),
             SetConstraints(SetConstraintsStmt),
             TsDict(crate::sql::fts::TsDictCmd),
+            Reindex(ReindexStmt),
         }
         let mut pieces = Vec::new();
         for segment in crate::sql::parser::split_statements(sql) {
@@ -458,6 +497,9 @@ impl<S: RelationalStorage> Session<S> {
                 // — sqlparser 0.62 has no AST for these, so they are routed to
                 // the hand parser the same way `ALTER EXTENSION` is.
                 pieces.push(Piece::TsDict(crate::sql::fts::parse_ts_dict_ddl(&segment)?));
+            } else if is_reindex(&segment) {
+                // sqlparser 0.62 has no AST for REINDEX either.
+                pieces.push(Piece::Reindex(parse_reindex(&segment)?));
             } else if let Some(feature) = unsupported_by_prefix(&segment) {
                 // Truthfulness contract: statements the engine deliberately
                 // does not implement are recognized by keyword prefix *before*
@@ -489,6 +531,9 @@ impl<S: RelationalStorage> Session<S> {
                 Piece::TsDict(cmd) => {
                     results.push(self.execute_ts_dict(cmd).await?);
                 }
+                Piece::Reindex(cmd) => {
+                    results.push(self.execute_reindex(&cmd).await?);
+                }
             }
         }
         Ok(results)
@@ -518,6 +563,13 @@ impl<S: RelationalStorage> Session<S> {
             return Err(SqlError::Syntax(
                 "CREATE/DROP TEXT SEARCH DICTIONARY is only supported over the simple query \
                  protocol — send it as an unprepared statement"
+                    .into(),
+            ));
+        }
+        if is_reindex(sql) {
+            return Err(SqlError::Syntax(
+                "REINDEX is only supported over the simple query protocol — send it as an \
+                 unprepared statement"
                     .into(),
             ));
         }
@@ -866,17 +918,14 @@ impl<S: RelationalStorage> Session<S> {
             }
         }
 
-        // ANN bookkeeping (RFC 0005): snapshot the set of hnsw index oids so
-        // any DDL that drops one — DROP INDEX, DROP TABLE/COLUMN, schema
-        // cascades — is caught by a single post-statement diff instead of
-        // per-path wiring. Eager forgetting inside a transaction that later
-        // rolls back only costs a rebuild: derived state self-heals.
-        #[cfg(feature = "vector-index")]
-        let hnsw_before: Vec<u32> = catalog
-            .indexes()
-            .filter(|i| i.method == "hnsw")
-            .map(|i| i.oid)
-            .collect();
+        // Derived-index bookkeeping (RFC 0005/0006): snapshot the keys of
+        // every hnsw and full-text index so any DDL that drops or redefines
+        // one — DROP INDEX, DROP TABLE/COLUMN, ALTER TYPE, schema cascades —
+        // is caught by a single post-statement diff instead of per-path
+        // wiring. Eager forgetting inside a transaction that later rolls
+        // back only costs a rebuild: derived state self-heals.
+        #[cfg(any(feature = "vector-index", feature = "fts-index"))]
+        let derived_before = derived_index_keys(&catalog);
 
         // Build the synchronous execution context and run.
         let now = chrono::Utc::now();
@@ -895,6 +944,17 @@ impl<S: RelationalStorage> Session<S> {
         #[cfg(feature = "vector-index")]
         {
             exec.ann = Some(self.db.ann.clone());
+        }
+        // Shared full-text runtime + this transaction's private rows (RFC 0006).
+        #[cfg(feature = "fts-index")]
+        {
+            exec.fts = Some(self.db.fts.clone());
+            if let Some(txn) = &self.txn {
+                exec.fts_txn = Arc::new(crate::sql::fts_index::FtsTxnState::from_overlay(
+                    &txn.overlay,
+                    &txn.truncated,
+                ));
+            }
         }
         // This transaction's `SET CONSTRAINTS` state, read-only for the
         // statement (see `ConstraintModes`); `None` in autocommit, which
@@ -942,18 +1002,14 @@ impl<S: RelationalStorage> Session<S> {
         // `DeferredTriggerFiring`) — splice into the transaction's queue.
         let new_deferred_triggers: Vec<_> = std::mem::take(&mut exec.deferred_triggers);
         let new_catalog = exec.catalog;
-        // Forget ANN state for hnsw indexes this statement dropped (see the
-        // `hnsw_before` snapshot above).
-        #[cfg(feature = "vector-index")]
+        // Forget derived state of indexes this statement dropped or
+        // redefined (see the `derived_before` snapshot above).
+        #[cfg(any(feature = "vector-index", feature = "fts-index"))]
         if catalog_dirty {
-            let after: std::collections::HashSet<u32> = new_catalog
-                .indexes()
-                .filter(|i| i.method == "hnsw")
-                .map(|i| i.oid)
-                .collect();
-            for oid in hnsw_before {
-                if !after.contains(&oid) {
-                    self.db.ann.forget(oid);
+            let after: HashSet<DerivedKey> = derived_index_keys(&new_catalog).into_iter().collect();
+            for key in derived_before {
+                if !after.contains(&key) {
+                    self.db.forget_derived(key);
                 }
             }
         }
@@ -1302,6 +1358,62 @@ impl<S: RelationalStorage> Session<S> {
         Ok(ExecResult::empty_command("SET CONSTRAINTS"))
     }
 
+    /// `REINDEX { INDEX | TABLE | SCHEMA | DATABASE | SYSTEM } name`: derived
+    /// indexes (hnsw, full-text gin) forget their state and rebuild from rows
+    /// on next use; btree indexes are rebuilt per statement anyway.
+    async fn execute_reindex(&mut self, cmd: &ReindexStmt) -> Result<ExecResult> {
+        let catalog = match &self.txn {
+            Some(txn) => txn.catalog.clone(),
+            None => self.load_catalog().await?,
+        };
+        let schema_of = |parts: &[String]| -> Option<String> {
+            (parts.len() >= 2).then(|| parts[parts.len() - 2].clone())
+        };
+        let name = cmd.name.last().cloned().unwrap_or_default();
+        let targets: Vec<&crate::relational::catalog::Index> = match cmd.kind {
+            ReindexKind::Index => {
+                let found = match schema_of(&cmd.name) {
+                    Some(sch) => catalog.get_index(&QualifiedName::new(sch, name.clone())),
+                    None => catalog.search_path.iter().find_map(|sch| {
+                        catalog.get_index(&QualifiedName::new(sch.clone(), name.clone()))
+                    }),
+                };
+                vec![found.ok_or_else(|| SqlError::UndefinedIndex(name.clone()))?]
+            }
+            ReindexKind::Table => {
+                let q = catalog
+                    .resolve_table_name(schema_of(&cmd.name).as_deref(), &name)
+                    .ok_or_else(|| SqlError::UndefinedTable(name.clone()))?;
+                catalog.indexes_for_table(&q.schema, &q.name)
+            }
+            ReindexKind::Schema => {
+                if !catalog.indexes().any(|i| i.schema == name)
+                    && catalog.tables().all(|t| t.schema != name)
+                {
+                    return Err(SqlError::UndefinedSchema(name));
+                }
+                catalog.indexes().filter(|i| i.schema == name).collect()
+            }
+            ReindexKind::Database => catalog.indexes().collect(),
+            ReindexKind::System => Vec::new(),
+        };
+        #[cfg(any(feature = "vector-index", feature = "fts-index"))]
+        {
+            let keys = derived_index_keys(&catalog);
+            for idx in targets {
+                for key in keys.iter().filter(|k| k.oid() == idx.oid) {
+                    self.db.forget_derived(*key);
+                }
+            }
+        }
+        #[cfg(not(any(feature = "vector-index", feature = "fts-index")))]
+        let _ = targets;
+        if self.txn.is_none() {
+            self.db.locks.release_transaction(self.session_id);
+        }
+        Ok(ExecResult::empty_command("REINDEX"))
+    }
+
     /// Persist a modified catalog the way `execute_inner`'s tail does: stage
     /// it on the open transaction, or save it and release autocommit locks.
     async fn persist_catalog(&mut self, catalog: Catalog) -> Result<()> {
@@ -1350,7 +1462,7 @@ impl<S: RelationalStorage> Session<S> {
             // and reports the plan decisions actually taken (EXPLAIN ANALYZE
             // semantics). Restricted to SELECT so EXPLAIN can never run DML
             // side effects.
-            #[cfg(feature = "vector-index")]
+            #[cfg(any(feature = "vector-index", feature = "fts-index"))]
             Statement::Explain {
                 statement: inner, ..
             } => {
@@ -1468,6 +1580,12 @@ impl<S: RelationalStorage> Session<S> {
                 | ("DROP", "SEQUENCE")
         ) {
             return Ok(ExecResult::empty_command(format!("{first} {second}")));
+        }
+        // VACUUM / CHECKPOINT commit the full-text indexes' in-memory deltas
+        // (RFC 0006); there is nothing else for them to do here.
+        #[cfg(feature = "fts-index")]
+        if matches!(first.as_str(), "VACUUM" | "CHECKPOINT") {
+            self.db.fts.flush_all();
         }
         match first.as_str() {
             "SET" | "RESET" | "DISCARD" | "DEALLOCATE" | "LISTEN" | "UNLISTEN" | "CHECKPOINT"
@@ -1607,11 +1725,16 @@ impl<S: RelationalStorage> Session<S> {
     // ---- storage helpers -----------------------------------------------
 
     async fn load_catalog(&self) -> Result<Catalog> {
-        match self.db.storage.load_catalog().await? {
+        let catalog = match self.db.storage.load_catalog().await? {
             Some(json) => serde_json::from_value(json)
-                .map_err(|e| SqlError::Storage(format!("corrupt catalog: {e}"))),
-            None => Ok(Catalog::new(&self.db.name)),
-        }
+                .map_err(|e| SqlError::Storage(format!("corrupt catalog: {e}")))?,
+            None => Catalog::new(&self.db.name),
+        };
+        // A committed catalog: full-text indexes a peer dropped are swept
+        // here, since their DROP never ran this node's post-statement diff.
+        #[cfg(feature = "fts-index")]
+        self.db.fts.observe_catalog(&catalog);
+        Ok(catalog)
     }
 
     async fn save_catalog(&self, catalog: &Catalog) -> Result<()> {
@@ -1802,6 +1925,13 @@ impl<S: RelationalStorage> Session<S> {
         {
             exec.ann = Some(self.db.ann.clone());
         }
+        #[cfg(feature = "fts-index")]
+        {
+            exec.fts = Some(self.db.fts.clone());
+            exec.fts_txn = Arc::new(crate::sql::fts_index::FtsTxnState::from_overlay(
+                overlay, truncated,
+            ));
+        }
         exec.fk_drain_deferred(checks)
     }
 
@@ -1837,6 +1967,7 @@ impl<S: RelationalStorage> Session<S> {
                 tables.insert(q, t);
             }
         }
+        #[allow(unused_mut)]
         let mut exec = Exec::new(
             catalog.clone(),
             tables,
@@ -1850,6 +1981,13 @@ impl<S: RelationalStorage> Session<S> {
         #[cfg(feature = "vector-index")]
         {
             exec.ann = Some(self.db.ann.clone());
+        }
+        #[cfg(feature = "fts-index")]
+        {
+            exec.fts = Some(self.db.fts.clone());
+            exec.fts_txn = Arc::new(crate::sql::fts_index::FtsTxnState::from_overlay(
+                overlay, truncated,
+            ));
         }
         exec.fire_deferred(firings)?;
         let mutations = std::mem::take(&mut *exec.mutations.lock().unwrap());
@@ -2415,6 +2553,127 @@ fn map_lock_table_mode(mode: Option<sqlparser::ast::LockTableMode>) -> LockMode 
     }
 }
 
+/// A derived (engine-runtime) index: hnsw by oid, full-text by oid + spec
+/// hash (a redefinition — e.g. a column ordinal shift — is a new index).
+#[cfg(any(feature = "vector-index", feature = "fts-index"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DerivedKey {
+    #[cfg(feature = "vector-index")]
+    Hnsw(u32),
+    #[cfg(feature = "fts-index")]
+    Fts(u32, u64),
+}
+
+#[cfg(any(feature = "vector-index", feature = "fts-index"))]
+impl DerivedKey {
+    fn oid(&self) -> u32 {
+        match self {
+            #[cfg(feature = "vector-index")]
+            DerivedKey::Hnsw(oid) => *oid,
+            #[cfg(feature = "fts-index")]
+            DerivedKey::Fts(oid, _) => *oid,
+        }
+    }
+}
+
+/// Keys of every derived index in `catalog`.
+#[cfg(any(feature = "vector-index", feature = "fts-index"))]
+fn derived_index_keys(catalog: &Catalog) -> Vec<DerivedKey> {
+    #[allow(unused_mut)]
+    let mut keys = Vec::new();
+    #[cfg(feature = "vector-index")]
+    keys.extend(
+        catalog
+            .indexes()
+            .filter(|i| i.method == "hnsw")
+            .map(|i| DerivedKey::Hnsw(i.oid)),
+    );
+    #[cfg(feature = "fts-index")]
+    keys.extend(
+        crate::sql::fts_index::catalog_keys(catalog)
+            .into_iter()
+            .map(|(oid, spec)| DerivedKey::Fts(oid, spec)),
+    );
+    keys
+}
+
+#[cfg(any(feature = "vector-index", feature = "fts-index"))]
+impl<S: RelationalStorage> Database<S> {
+    /// Drop the runtime state of a derived index (DROP / REINDEX).
+    fn forget_derived(&self, key: DerivedKey) {
+        match key {
+            #[cfg(feature = "vector-index")]
+            DerivedKey::Hnsw(oid) => self.ann.forget(oid),
+            #[cfg(feature = "fts-index")]
+            DerivedKey::Fts(oid, spec) => self.fts.forget(oid, spec),
+        }
+    }
+}
+
+/// `REINDEX` target kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReindexKind {
+    Index,
+    Table,
+    Schema,
+    Database,
+    System,
+}
+
+/// A parsed `REINDEX [ ( options ) ] kind [ CONCURRENTLY ] name`.
+#[derive(Debug, Clone)]
+struct ReindexStmt {
+    kind: ReindexKind,
+    /// Case-folded dotted name parts (empty for `DATABASE`/`SYSTEM` without
+    /// a name).
+    name: Vec<String>,
+}
+
+fn is_reindex(segment: &str) -> bool {
+    leading_keywords(segment, 1).first().map(String::as_str) == Some("REINDEX")
+}
+
+/// Hand parser for `REINDEX` (sqlparser 0.62 has no AST for it).
+fn parse_reindex(segment: &str) -> Result<ReindexStmt> {
+    let syntax = || SqlError::Syntax(format!("syntax error in REINDEX: \"{}\"", segment.trim()));
+    let body = segment.trim().trim_end_matches(';').trim();
+    let mut rest = body.get("REINDEX".len()..).ok_or_else(syntax)?.trim_start();
+    // `( VERBOSE, TABLESPACE x, … )` options: accepted and ignored.
+    if rest.starts_with('(') {
+        let close = rest.find(')').ok_or_else(syntax)?;
+        rest = rest[close + 1..].trim_start();
+    }
+    let mut words = rest.splitn(2, char::is_whitespace);
+    let kind = match words.next().unwrap_or("").to_ascii_uppercase().as_str() {
+        "INDEX" => ReindexKind::Index,
+        "TABLE" => ReindexKind::Table,
+        "SCHEMA" => ReindexKind::Schema,
+        "DATABASE" => ReindexKind::Database,
+        "SYSTEM" => ReindexKind::System,
+        _ => return Err(syntax()),
+    };
+    let mut rest = words.next().unwrap_or("").trim();
+    if rest.len() >= 12 && rest[..12].eq_ignore_ascii_case("CONCURRENTLY") {
+        rest = rest[12..].trim();
+    }
+    let name = if rest.is_empty() {
+        if matches!(kind, ReindexKind::Database | ReindexKind::System) {
+            Vec::new()
+        } else {
+            return Err(syntax());
+        }
+    } else {
+        match crate::sql::parser::parse_expr(rest).map_err(|_| syntax())? {
+            sqlparser::ast::Expr::Identifier(i) => vec![crate::sql::names::ident_name(&i)],
+            sqlparser::ast::Expr::CompoundIdentifier(parts) => {
+                parts.iter().map(crate::sql::names::ident_name).collect()
+            }
+            _ => return Err(syntax()),
+        }
+    };
+    Ok(ReindexStmt { kind, name })
+}
+
 /// Values `SHOW` reports for standard PostgreSQL parameters we do not track
 /// as session variables. Mirrors what the pgwire startup already advertises.
 fn builtin_show_default(name: &str) -> Option<String> {
@@ -2427,6 +2686,14 @@ fn builtin_show_default(name: &str) -> Option<String> {
         "standard_conforming_strings" => Some("on".to_string()),
         "lock_timeout" => Some("0".to_string()),
         "search_path" => Some("\"$user\", public".to_string()),
+        "guardian.enable_fts_index" => Some(
+            if cfg!(feature = "fts-index") {
+                "on"
+            } else {
+                "off"
+            }
+            .to_string(),
+        ),
         _ => None,
     }
 }
