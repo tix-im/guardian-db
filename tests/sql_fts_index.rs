@@ -40,6 +40,25 @@ async fn err_code(s: &mut Session<MemoryStorage>, sql: &str) -> String {
     }
 }
 
+#[tokio::test]
+async fn reindex_unicode_names_and_empty_schema() {
+    let db = db();
+    let mut s = session(&db);
+    ok(&mut s, "CREATE TABLE \"éééééé\" (id int)").await;
+    ok(&mut s, "CREATE INDEX \"aaaaaaaaaaé\" ON \"éééééé\" (id)").await;
+    ok(&mut s, "CREATE TABLE concurrently_named (id int)").await;
+    ok(&mut s, "REINDEX TABLE \"éééééé\"").await;
+    ok(&mut s, "REINDEX INDEX \"aaaaaaaaaaé\"").await;
+    ok(&mut s, "REINDEX TABLE concurrently_named").await;
+    ok(&mut s, "REINDEX TABLE CoNcUrReNtLy concurrently_named").await;
+    ok(&mut s, "CREATE SCHEMA empty_reindex_schema").await;
+    ok(&mut s, "REINDEX SCHEMA empty_reindex_schema").await;
+    assert_eq!(
+        err_code(&mut s, "REINDEX SCHEMA missing_reindex_schema").await,
+        "3F000"
+    );
+}
+
 /// All rows rendered as text (NULL → "NULL").
 async fn rows(s: &mut Session<MemoryStorage>, sql: &str) -> Vec<Vec<String>> {
     match ok(s, sql).await.pop() {

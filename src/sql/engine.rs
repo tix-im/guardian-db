@@ -1387,9 +1387,7 @@ impl<S: RelationalStorage> Session<S> {
                 catalog.indexes_for_table(&q.schema, &q.name)
             }
             ReindexKind::Schema => {
-                if !catalog.indexes().any(|i| i.schema == name)
-                    && catalog.tables().all(|t| t.schema != name)
-                {
+                if !catalog.has_schema(&name) {
                     return Err(SqlError::UndefinedSchema(name));
                 }
                 catalog.indexes().filter(|i| i.schema == name).collect()
@@ -2654,8 +2652,13 @@ fn parse_reindex(segment: &str) -> Result<ReindexStmt> {
         _ => return Err(syntax()),
     };
     let mut rest = words.next().unwrap_or("").trim();
-    if rest.len() >= 12 && rest[..12].eq_ignore_ascii_case("CONCURRENTLY") {
-        rest = rest[12..].trim();
+    let mut tokens = rest.splitn(2, char::is_whitespace);
+    if tokens
+        .next()
+        .unwrap_or("")
+        .eq_ignore_ascii_case("CONCURRENTLY")
+    {
+        rest = tokens.next().unwrap_or("").trim();
     }
     let name = if rest.is_empty() {
         if matches!(kind, ReindexKind::Database | ReindexKind::System) {
