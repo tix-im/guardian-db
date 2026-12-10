@@ -129,6 +129,59 @@ fn article(id: &str, title: &str, body: &str, tags: &[&str]) -> serde_json::Valu
     json!({"_id": id, "title": title, "body": body, "meta": {"tags": tags}})
 }
 
+#[derive(Debug)]
+struct RejectBatchKey;
+
+impl PayloadCodec for RejectBatchKey {
+    fn encode(&self, ctx: &RecordCtx<'_>, p: &[u8]) -> crate::guardian::error::Result<Vec<u8>> {
+        if ctx.key == "rejected" {
+            return Err(crate::guardian::error::GuardianError::Store(
+                "injected batch encode failure".into(),
+            ));
+        }
+        Ok(p.to_vec())
+    }
+
+    fn decode(&self, _: &RecordCtx<'_>, s: &[u8]) -> crate::guardian::error::Result<Vec<u8>> {
+        Ok(s.to_vec())
+    }
+
+    fn codec_id(&self) -> &str {
+        "test-reject-batch-key"
+    }
+}
+
+#[tokio::test]
+async fn concrete_put_all_partial_failure_keeps_applied_keys_searchable() {
+    let tmp = TempDir::new().unwrap();
+    let c = client(tmp.path()).await;
+    let mut store = open_store(
+        &c,
+        tmp.path(),
+        &unique_name(),
+        Some(Arc::new(RejectBatchKey)),
+    )
+    .await;
+    store.ensure_text_index(spec()).await.unwrap();
+
+    // Call the concrete batch implementation, not the wrapper's put loop.
+    let err = store
+        .put_all(vec![
+            article("applied", "searchable", "successful prefix", &[]),
+            article("rejected", "searchable", "failed key", &[]),
+            article("later", "searchable", "unattempted suffix", &[]),
+        ])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("injected batch encode failure"),
+        "{err}"
+    );
+    // No sync or ensure: the batch itself must feed its successfully applied keys.
+    assert_eq!(keys(&store, "searchable").await, vec!["applied"]);
+    store.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn every_write_path_feeds_the_index() {
     let tmp = TempDir::new().unwrap();
