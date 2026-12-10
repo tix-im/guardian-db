@@ -260,6 +260,11 @@ path = "examples/vector_index_bench.rs"
 required-features = ["vector-index"]
 
 [[example]]
+name = "fts_index_bench"
+path = "examples/fts_index_bench.rs"
+required-features = ["sql", "fts-index"]
+
+[[example]]
 name = "rag_demo"
 path = "examples/rag_demo.rs"
 required-features = ["rag"]
