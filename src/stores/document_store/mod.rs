@@ -56,6 +56,9 @@ struct MirrorEntry {
 pub struct DocumentStoreIndex {
     index: Arc<RwLock<HashMap<String, MirrorEntry>>>,
     generation: Arc<std::sync::atomic::AtomicU64>,
+    versions: Arc<RwLock<HashMap<String, u64>>>,
+    cleared: Arc<std::sync::atomic::AtomicU64>,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// What an incremental refresh changed in the mirror.
@@ -93,6 +96,9 @@ impl DocumentStoreIndex {
         Self {
             index: Arc::new(RwLock::new(HashMap::new())),
             generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            versions: Arc::new(RwLock::new(HashMap::new())),
+            cleared: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -133,9 +139,12 @@ impl DocumentStoreIndex {
     /// Insert stored bytes whose content hash is already known.
     pub fn insert_hashed(&self, key: String, value: Vec<u8>, hash: ContentHash) {
         let mut guard = self.index.write();
-        guard.insert(key, MirrorEntry { value, hash });
-        self.generation
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        guard.insert(key.clone(), MirrorEntry { value, hash });
+        let version = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.versions.write().insert(key, version);
     }
 
     /// Apply a refresh in one step: insert `delta.upserts`, then remove every
@@ -147,10 +156,10 @@ impl DocumentStoreIndex {
         generation: u64,
     ) {
         let mut guard = self.index.write();
-        if self.generation.load(std::sync::atomic::Ordering::Relaxed) != generation {
-            delta.upserts.clear();
-            return;
-        }
+        let versions = self.versions.read();
+        let cleared = self.cleared.load(std::sync::atomic::Ordering::Relaxed) > generation;
+        let changed = |key: &str| cleared || versions.get(key).is_some_and(|v| *v > generation);
+        delta.upserts.retain(|(key, _, _)| !changed(key));
         for (k, v, h) in &delta.upserts {
             guard.insert(
                 k.clone(),
@@ -161,28 +170,34 @@ impl DocumentStoreIndex {
             );
         }
         guard.retain(|k, _| {
-            let keep = present.contains(k);
+            let keep = present.contains(k) || changed(k);
             if !keep {
                 delta.removals.push(k.clone());
             }
             keep
         });
-        self.generation
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn remove(&self, key: &str) {
         let mut guard = self.index.write();
         guard.remove(key);
-        self.generation
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let version = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.versions.write().insert(key.to_owned(), version);
     }
 
     pub fn clear_all(&self) {
         let mut guard = self.index.write();
         guard.clear();
-        self.generation
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let version = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.cleared
+            .store(version, std::sync::atomic::Ordering::Relaxed);
+        self.versions.write().clear();
     }
 
     pub fn len(&self) -> usize {
@@ -218,6 +233,31 @@ mod mirror_refresh_tests {
         assert_eq!(index.get_value("existing"), Some(b"new".to_vec()));
         assert_eq!(index.get_value("added"), Some(b"local".to_vec()));
     }
+
+    #[test]
+    fn refresh_applies_unrelated_changes_and_respects_tombstones() {
+        let index = DocumentStoreIndex::new();
+        index.insert("deleted".into(), b"old".to_vec());
+        let generation = index.generation.load(Ordering::Relaxed);
+        index.remove("deleted");
+        index.insert("local".into(), b"local".to_vec());
+        let mut delta = IndexDelta {
+            upserts: vec![
+                ("deleted".into(), b"stale".to_vec(), [1; 32]),
+                ("remote".into(), b"remote".to_vec(), [2; 32]),
+            ],
+            removals: vec![],
+        };
+        index.apply_refresh(
+            &mut delta,
+            &HashSet::from(["deleted".into(), "remote".into()]),
+            generation,
+        );
+        assert_eq!(delta.keys(), vec!["remote"]);
+        assert_eq!(index.get_value("deleted"), None);
+        assert_eq!(index.get_value("local"), Some(b"local".to_vec()));
+        assert_eq!(index.get_value("remote"), Some(b"remote".to_vec()));
+    }
 }
 
 /// Brings the in-memory index in line with the current state of the iroh-docs
@@ -231,6 +271,7 @@ async fn refresh_doc_index(
     client: &Arc<IrohClient>,
     index: &Arc<DocumentStoreIndex>,
 ) -> Result<IndexDelta> {
+    let _refresh = index.refresh_lock.lock().await;
     let (before, generation) = {
         let guard = index.index.read();
         (
@@ -333,8 +374,7 @@ impl StoreIndex for DocumentStoreIndex {
     }
 
     fn clear(&mut self) -> std::result::Result<(), Self::Error> {
-        let mut guard = self.index.write();
-        guard.clear();
+        self.clear_all();
         Ok(())
     }
 }
@@ -428,6 +468,9 @@ impl Store for GuardianDBDocumentStore {
         Box::new(DocumentStoreIndex {
             index: self.index.index.clone(),
             generation: self.index.generation.clone(),
+            versions: self.index.versions.clone(),
+            cleared: self.index.cleared.clone(),
+            refresh_lock: self.index.refresh_lock.clone(),
         })
     }
 
