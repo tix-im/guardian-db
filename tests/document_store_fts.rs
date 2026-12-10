@@ -74,6 +74,64 @@ impl PayloadCodec for BitFlip {
     }
 }
 
+/// Fail during the write loop, after the first key has reached storage.
+#[derive(Debug)]
+struct RejectSecondKey;
+
+impl PayloadCodec for RejectSecondKey {
+    fn encode(
+        &self,
+        ctx: &RecordCtx<'_>,
+        p: &[u8],
+    ) -> guardian_db::guardian::error::Result<Vec<u8>> {
+        if ctx.key == "rejected" {
+            return Err(GuardianError::Store("injected batch encode failure".into()));
+        }
+        Ok(p.to_vec())
+    }
+
+    fn decode(&self, _: &RecordCtx<'_>, s: &[u8]) -> guardian_db::guardian::error::Result<Vec<u8>> {
+        Ok(s.to_vec())
+    }
+
+    fn codec_id(&self) -> &str {
+        "test-reject-second-key"
+    }
+}
+
+#[tokio::test]
+async fn put_all_partial_failure_keeps_applied_keys_searchable() {
+    let node = TestNode::new("fts_partial_batch").await.expect("node");
+    let docs = node
+        .db
+        .docs(
+            "fts-partial",
+            Some(CreateDBOptions {
+                payload_codec: Some(Arc::new(RejectSecondKey)),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("store");
+    fts(&docs).ensure_text_index(spec()).await.unwrap();
+
+    let err = docs
+        .put_all(vec![
+            note("applied", "searchable", "successful prefix"),
+            note("rejected", "searchable", "failed key"),
+            note("unattempted", "searchable", "unattempted suffix"),
+        ])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("injected batch encode failure"),
+        "{err}"
+    );
+    // No sync or ensure here: the batch's own feed must expose its prefix.
+    assert_eq!(keys(&docs, "searchable").await, vec!["applied"]);
+    assert_eq!(docs.get("applied", None).await.unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn peer_search_follows_replicated_writes() {
     init_test_logging();

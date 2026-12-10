@@ -130,6 +130,10 @@ impl Source {
     }
 }
 
+/// A one-shot flush result or panic injected inside the blocking task.
+#[cfg(test)]
+type DebounceTestHook = Box<dyn FnOnce() -> std::result::Result<(), FtsError> + Send>;
+
 /// Owns the native full-text indexes of one document store.
 pub struct StoreTextIndexer {
     src: Source,
@@ -143,6 +147,9 @@ pub struct StoreTextIndexer {
     dirty: AtomicBool,
     debounce_started: AtomicBool,
     closed: AtomicBool,
+    /// One-shot failure injection at the blocking flush boundary.
+    #[cfg(test)]
+    debounce_test_hook: Mutex<Option<DebounceTestHook>>,
 }
 
 impl std::fmt::Debug for StoreTextIndexer {
@@ -582,6 +589,8 @@ impl StoreTextIndexer {
             dirty: AtomicBool::new(false),
             debounce_started: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            #[cfg(test)]
+            debounce_test_hook: Mutex::new(None),
         }
     }
 
@@ -651,10 +660,19 @@ impl StoreTextIndexer {
                 }
                 let engines: Vec<Arc<FtsIndex>> =
                     me.snapshot().iter().map(|i| i.engine.fts.clone()).collect();
+                #[cfg(test)]
+                let mut hook = me.debounce_test_hook.lock().take();
                 let r = tokio::task::spawn_blocking(move || {
                     let mut failed = false;
                     for fts in engines {
-                        if let Err(e) = fts.flush() {
+                        #[cfg(not(test))]
+                        let result = fts.flush();
+                        #[cfg(test)]
+                        let result = match hook.take() {
+                            Some(hook) => hook().and_then(|()| fts.flush()),
+                            None => fts.flush(),
+                        };
+                        if let Err(e) = result {
                             debug!(error = %e, "fts: debounced commit failed");
                             failed = true;
                         }
@@ -878,6 +896,103 @@ mod tests {
             .field(TextField::new("/title").boost(2.0))
             .field(TextField::new("/body"))
             .field(TextField::new("/meta/tags"))
+    }
+
+    fn indexer() -> Arc<StoreTextIndexer> {
+        Arc::new(StoreTextIndexer::new(
+            Arc::new(DocumentStoreIndex::new()),
+            Arc::new(crate::stores::payload_codec::IdentityCodec),
+            "test-store".into(),
+            IN_MEMORY_DIR,
+            &[0; 32],
+        ))
+    }
+
+    async fn debounce_failure_retries(panic_in_task: bool) {
+        let me = indexer();
+        me.ensure(spec()).await.unwrap();
+        let (attempted, attempt) = tokio::sync::oneshot::channel();
+        *me.debounce_test_hook.lock() = Some(Box::new(move || {
+            attempted.send(()).unwrap();
+            assert!(!panic_in_task, "injected blocking flush panic");
+            Err(FtsError::Index("injected flush failure".into()))
+        }));
+        me.src
+            .mirror
+            .insert("one".into(), br#"{"title":"retry"}"#.to_vec());
+        me.sync_keys(vec!["one".into()]).await;
+        assert_eq!(me.stats("articles").unwrap().engine.delta_entries, 1);
+
+        tokio::time::timeout(Duration::from_secs(10), attempt)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(400), async {
+            while !me.dirty.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("failed debounce must restore dirty before the next interval");
+        assert_eq!(me.stats("articles").unwrap().engine.delta_entries, 1);
+
+        // No new writes: only a later debounce interval can commit this delta.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let stats = me.stats("articles").unwrap().engine;
+                if stats.delta_entries == 0 && stats.committed_docs == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("later interval must retry successfully");
+        assert!(!me.dirty.load(Ordering::Acquire));
+        me.close().await;
+    }
+
+    #[tokio::test]
+    async fn debounced_flush_error_restores_dirty_and_retries() {
+        debounce_failure_retries(false).await;
+    }
+
+    #[tokio::test]
+    async fn debounced_blocking_task_panic_restores_dirty_and_retries() {
+        debounce_failure_retries(true).await;
+    }
+
+    #[tokio::test]
+    async fn ensure_waiting_on_admin_rechecks_closed_before_publishing() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        let me = indexer();
+        let admin = me.admin.lock().await;
+        let mut close = Box::pin(me.close());
+        // Queue close first: Tokio's mutex admits waiters in FIFO order.
+        poll_fn(|cx| {
+            assert!(close.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let mut ensure = Box::pin(me.ensure(spec()));
+        poll_fn(|cx| {
+            // Its only await so far is admin: the first closed check passed.
+            assert!(ensure.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert!(!me.closed.load(Ordering::Acquire));
+        drop(admin);
+        close.await;
+        let err = ensure.await.unwrap_err();
+        assert!(matches!(err, GuardianError::Store(ref message) if message == "store is closed"));
+        assert!(
+            me.indexes.read().is_empty(),
+            "ensure must not publish an engine after close"
+        );
+        assert!(!me.debounce_started.load(Ordering::Acquire));
     }
 
     #[test]

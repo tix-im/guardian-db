@@ -53,6 +53,18 @@ struct MirrorEntry {
 /// records the BLAKE3 hash of its stored bytes (equal to the iroh-docs
 /// content hash), so refreshes only fetch content that changed and derived
 /// indexes can detect changes without comparing bytes.
+///
+/// Refresh coordination: `refresh_lock` serializes refreshes across their async
+/// snapshot/fetch/apply work; it does not block local mutations. A refresh takes
+/// its hash snapshot and `generation` under the `index` read lock. Local puts,
+/// deletes and clears bump `generation` while holding the `index` write lock,
+/// so the data change and its version are atomic to snapshot/apply observers.
+/// Whenever both locks are needed, the order is `index` then `versions`.
+/// At apply time, per-key `versions` newer than the snapshot protect local
+/// changes from stale refresh upserts/removals. Deleted keys retain version
+/// tombstones: removing them would allow an in-flight refresh to resurrect a
+/// deleted value. `cleared` is a store-wide tombstone protecting every key from
+/// snapshots predating a clear, allowing that clear to discard per-key versions.
 pub struct DocumentStoreIndex {
     index: Arc<RwLock<HashMap<String, MirrorEntry>>>,
     generation: Arc<std::sync::atomic::AtomicU64>,
