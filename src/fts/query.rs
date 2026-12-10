@@ -99,6 +99,7 @@ pub fn parse_query(input: &str, opts: &ParseOptions<'_>) -> Result<Option<FtsQue
         pos: 0,
         opts,
         scope: None,
+        depth: 0,
     };
     if p.tokens.is_empty() {
         return Ok(None);
@@ -111,6 +112,29 @@ pub fn parse_query(input: &str, opts: &ParseOptions<'_>) -> Result<Option<FtsQue
         )));
     }
     Ok(q)
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    #[test]
+    fn nesting_limit_covers_unary_groups_and_mixed_input() {
+        let opts = ParseOptions::new(TsConfig::Simple);
+        for input in [
+            format!("{}word", "NOT ".repeat(1000)),
+            format!("{}word", "+".repeat(1000)),
+            format!("{}word{}", "(".repeat(1000), ")".repeat(1000)),
+            format!(
+                "{}{}word{}",
+                "NOT ".repeat(40),
+                "(".repeat(40),
+                ")".repeat(40)
+            ),
+        ] {
+            assert_eq!(parse_query(&input, &opts).unwrap_err().sqlstate(), "42601");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -343,9 +367,23 @@ struct Parser<'o, 'a> {
     opts: &'o ParseOptions<'a>,
     /// Field applied to leaves inside a `field:( … )` group.
     scope: Option<u32>,
+    depth: usize,
 }
 
 impl Parser<'_, '_> {
+    fn nested(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<Option<FtsQuery>>,
+    ) -> Result<Option<FtsQuery>> {
+        const MAX_DEPTH: usize = 64;
+        if self.depth >= MAX_DEPTH {
+            return Err(FtsError::Syntax("query nesting limit exceeded".into()));
+        }
+        self.depth += 1;
+        let result = f(self);
+        self.depth -= 1;
+        result
+    }
     fn peek(&self) -> Option<&Tok> {
         self.tokens.get(self.pos)
     }
@@ -405,11 +443,13 @@ impl Parser<'_, '_> {
         match self.peek() {
             Some(Tok::Not) | Some(Tok::Minus) => {
                 self.pos += 1;
-                Ok(self.parse_unary()?.map(|q| FtsQuery::Not(Box::new(q))))
+                Ok(self
+                    .nested(|p| p.parse_unary())?
+                    .map(|q| FtsQuery::Not(Box::new(q))))
             }
             Some(Tok::Plus) => {
                 self.pos += 1;
-                self.parse_unary()
+                self.nested(|p| p.parse_unary())
             }
             _ => self.parse_primary(None),
         }
@@ -436,7 +476,7 @@ impl Parser<'_, '_> {
                     if field.is_some() {
                         self.scope = field;
                     }
-                    let r = self.parse_or();
+                    let r = self.nested(|p| p.parse_or());
                     self.scope = saved;
                     r?
                 };

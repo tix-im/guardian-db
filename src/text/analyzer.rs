@@ -196,6 +196,15 @@ fn is_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b >= 0x80
 }
 
+fn is_word_at(bytes: &[u8], i: usize) -> bool {
+    let c = std::str::from_utf8(&bytes[i..i + utf8_char_len(bytes, i)])
+        .expect("valid UTF-8")
+        .chars()
+        .next()
+        .unwrap();
+    c.is_alphanumeric() || unicode_normalization::char::is_combining_mark(c)
+}
+
 /// Byte length of the UTF-8 codepoint whose first byte is at `bytes[i]`.
 #[inline]
 fn utf8_char_len(bytes: &[u8], i: usize) -> usize {
@@ -216,7 +225,7 @@ fn scan_word_run(bytes: &[u8], start: usize) -> usize {
         let b = bytes[i];
         if b.is_ascii_alphanumeric() {
             i += 1;
-        } else if b >= 0x80 {
+        } else if b >= 0x80 && is_word_at(bytes, i) {
             i += utf8_char_len(bytes, i);
         } else {
             break;
@@ -281,7 +290,7 @@ fn scan_hword(bytes: &[u8], start: usize) -> usize {
             break;
         }
         let after = i + 1;
-        if after >= n || !is_token_byte(bytes[after]) {
+        if after >= n || !is_word_at(bytes, after) {
             break;
         }
         i = scan_word_run(bytes, after);
@@ -321,7 +330,7 @@ fn scan_url(bytes: &[u8], start: usize) -> usize {
             )
         {
             i += 1;
-        } else if b >= 0x80 {
+        } else if b >= 0x80 && is_word_at(bytes, i) {
             i += utf8_char_len(bytes, i);
         } else {
             break;
@@ -365,8 +374,8 @@ pub fn scan_spans(text: &str) -> Vec<Span> {
         let b = bytes[i];
 
         // Skip separators (ASCII non-alnum).
-        if !is_token_byte(b) {
-            i += 1;
+        if !is_word_at(bytes, i) {
+            i += utf8_char_len(bytes, i);
             continue;
         }
 
@@ -409,7 +418,7 @@ pub fn scan_spans(text: &str) -> Vec<Span> {
         if word_end < n
             && bytes[word_end] == b'-'
             && word_end + 1 < n
-            && is_token_byte(bytes[word_end + 1])
+            && is_word_at(bytes, word_end + 1)
         {
             let compound_end = scan_hword(bytes, i);
             push(&mut spans, i, compound_end, TokenKind::HWord);
@@ -2874,11 +2883,15 @@ static STOP_WORDS: [&str; 127] = [
 /// Is `w[i]` a consonant under Porter's definition (`y` is a consonant at the
 /// start of the word or after a vowel)?
 fn is_cons(w: &[u8], i: usize) -> bool {
-    match w[i] {
-        b'a' | b'e' | b'i' | b'o' | b'u' => false,
-        b'y' => i == 0 || !is_cons(w, i - 1),
-        _ => true,
+    let mut start = i;
+    while start > 0 && w[start] == b'y' {
+        start -= 1;
     }
+    let base = match w[start] {
+        b'a' | b'e' | b'i' | b'o' | b'u' => false,
+        _ => true,
+    };
+    base ^ ((i - start) % 2 != 0)
 }
 
 /// Porter's measure *m* of the stem `w[..j]`.
@@ -2946,6 +2959,9 @@ fn apply_rules(w: &mut Vec<u8>, rules: &[(&str, &str)], min_m: usize) {
 /// alignments so common words stem the way PostgreSQL's `english_stem`
 /// dictionary does.
 pub fn porter_stem(word: &str) -> String {
+    if !word.is_ascii() {
+        return word.into();
+    }
     match word {
         "skis" => return "ski".into(),
         "skies" => return "sky".into(),
@@ -3094,6 +3110,15 @@ pub fn porter_stem(word: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unicode_boundaries_and_porter_safety() {
+        let text = "hello\u{00a0}world\u{3000}‘cafe\u{301}’";
+        let spans = super::scan_spans(text);
+        let words: Vec<_> = spans.iter().map(|s| &text[s.start..s.end]).collect();
+        assert_eq!(words, ["hello", "world", "cafe\u{301}"]);
+        assert_eq!(super::porter_stem("a\u{0fff}ing"), "a\u{0fff}ing");
+        assert!(!super::porter_stem(&format!("a{}ing", "y".repeat(10000))).is_empty());
+    }
     use super::*;
 
     #[test]
