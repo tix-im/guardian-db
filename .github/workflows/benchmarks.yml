@@ -65,7 +65,7 @@ env:
   # (they download models at build time) and the TUI.
   BENCH_FEATURES: odm sql pgwire supabase compute vector-index encryption
   GB_FEATURES: sql pgwire
-  ICOUNT_FEATURES: callgrind sql
+  ICOUNT_FEATURES: callgrind sql fork-stores
   GUNGRAUN_VERSION: 0.20.0
 
 jobs:
