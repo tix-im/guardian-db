@@ -382,6 +382,18 @@ harness = false
 name = "access_control_benchmarks"
 harness = false
 
+[[bench]]
+name = "concurrency_benchmarks"
+harness = false
+
+[[bench]]
+name = "sync_benchmarks"
+harness = false
+
+[[bench]]
+name = "p2p_benchmarks"
+harness = false
+
 [workspace]
 members = [
     "guardian-db-derive",
