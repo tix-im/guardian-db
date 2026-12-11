@@ -395,41 +395,26 @@ async fn test_discover_peers_active() {
 // ╚════════════════════════════════════════════════════════════════════════════════╝
 
 #[tokio::test]
-async fn test_cache_hit() {
+async fn test_repeated_read_hits_cache() {
     let (backend, _temp_dir) = create_test_backend().await;
 
-    // Adiciona conteúdo (vai para cache automaticamente)
-    let test_data = b"Cache test data";
-    let cursor = Cursor::new(test_data.to_vec());
-    let reader = Box::pin(cursor);
-    let add_response = backend.add(reader).await.expect("Failed to add");
-    let hash = add_response.hash.clone();
+    let test_data = generate_test_data(100 * 1024); // 100KB
+    let reader = Box::pin(Cursor::new(test_data.clone()));
+    let hash = backend.add(reader).await.expect("Failed to add").hash;
 
-    // Primeira leitura (deveria vir do cache)
-    let start = std::time::Instant::now();
-    let mut cat_reader = backend.cat(&hash).await.expect("Failed to cat");
-    let mut retrieved_data = Vec::new();
-    cat_reader
-        .read_to_end(&mut retrieved_data)
+    // Compara estatísticas do cache, não tempos: medir duração é instável sob carga.
+    for _ in 0..2 {
+        let mut reader = backend.cat(&hash).await.expect("Failed to cat");
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).await.expect("Failed to read");
+        assert_eq!(data, test_data);
+    }
+
+    let stats = backend
+        .get_cache_statistics()
         .await
-        .expect("Failed to read");
-    let first_duration = start.elapsed();
-
-    // Segunda leitura (deveria ser mais rápida - cache hit)
-    let start = std::time::Instant::now();
-    let mut cat_reader = backend.cat(&hash).await.expect("Failed to cat");
-    let mut retrieved_data2 = Vec::new();
-    cat_reader
-        .read_to_end(&mut retrieved_data2)
-        .await
-        .expect("Failed to read");
-    let second_duration = start.elapsed();
-
-    assert_eq!(retrieved_data, test_data);
-    assert_eq!(retrieved_data2, test_data);
-
-    // Segunda leitura deveria ser mais rápida ou igual
-    assert!(second_duration <= first_duration);
+        .expect("Failed to get cache stats");
+    assert!(stats.hit_ratio > 0.0, "a repeated read must hit the cache");
 }
 
 #[tokio::test]
@@ -918,44 +903,6 @@ async fn test_health_check_after_operations() {
     // Health check ainda deve estar ok
     let health = backend.health_check().await.expect("Failed health check");
     assert!(health.healthy);
-}
-
-#[tokio::test]
-async fn test_cache_hit_improves_performance() {
-    let (backend, _temp_dir) = create_test_backend().await;
-
-    // Adiciona conteúdo grande
-    let test_data = generate_test_data(100 * 1024); // 100KB
-    let cursor = Cursor::new(test_data.clone());
-    let reader = Box::pin(cursor);
-    let add_response = backend.add(reader).await.expect("Failed to add");
-    let hash = add_response.hash.clone();
-
-    // Primeira leitura (sem cache)
-    let start = std::time::Instant::now();
-    let mut cat_reader = backend.cat(&hash).await.expect("Failed to cat");
-    let mut retrieved_data = Vec::new();
-    cat_reader
-        .read_to_end(&mut retrieved_data)
-        .await
-        .expect("Failed to read");
-    let first_duration = start.elapsed();
-
-    // Segunda leitura (com cache - deveria ser mais rápida)
-    let start = std::time::Instant::now();
-    let mut cat_reader = backend.cat(&hash).await.expect("Failed to cat");
-    let mut retrieved_data2 = Vec::new();
-    cat_reader
-        .read_to_end(&mut retrieved_data2)
-        .await
-        .expect("Failed to read");
-    let second_duration = start.elapsed();
-
-    assert_eq!(retrieved_data, test_data);
-    assert_eq!(retrieved_data2, test_data);
-
-    // Segunda leitura deveria ser significativamente mais rápida (ou pelo menos não mais lenta)
-    assert!(second_duration <= first_duration * 2);
 }
 
 // ╔════════════════════════════════════════════════════════════════════════════════╗
