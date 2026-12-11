@@ -65,6 +65,7 @@ env:
   # (they download models at build time) and the TUI.
   BENCH_FEATURES: odm sql pgwire supabase compute vector-index encryption
   GB_FEATURES: sql pgwire
+  ICOUNT_FEATURES: callgrind sql
   GUNGRAUN_VERSION: 0.20.0
 
 jobs:
@@ -163,7 +164,7 @@ jobs:
         run: |
           set -euo pipefail
           export GUARDIANDB_BENCH_GIT_REV="${{ github.event.pull_request.head.sha }}"
-          cargo bench -p guardian-bench --features "callgrind sql" --bench 'cg_*'
+          cargo bench -p guardian-bench --features "$ICOUNT_FEATURES" --benches
           cargo run -p guardian-bench --release -- --label head --out target/icount/head.json \
             collect --callgrind-home target/gungraun
 
@@ -182,7 +183,7 @@ jobs:
             cd ../base
             export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target/base"
             export GUARDIANDB_BENCH_GIT_REV="$base"
-            cargo bench -p guardian-bench --features "callgrind sql" --bench 'cg_*'
+            cargo bench -p guardian-bench --features "$ICOUNT_FEATURES" --benches
           )
           cargo run -p guardian-bench --release -- --label base --out target/icount/base.json \
             collect --callgrind-home target/base/gungraun

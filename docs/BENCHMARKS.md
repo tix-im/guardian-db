@@ -80,7 +80,7 @@ lock contention are not visible to them. On identical code the counts vary by le
 # Linux only; the runner version must equal the crate version
 cargo install gungraun-runner --version 0.20.0 --locked
 
-GUNGRAUN_SAVE_SUMMARY=json cargo bench -p guardian-bench --features "callgrind sql" --bench 'cg_*'
+GUNGRAUN_SAVE_SUMMARY=json cargo bench -p guardian-bench --features "callgrind sql" --benches
 cargo run -p guardian-bench --release -- --out counts.json collect --callgrind-home target/gungraun
 ```
 
