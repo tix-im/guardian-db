@@ -370,6 +370,18 @@ harness = false
 name = "crypto_benchmarks"
 harness = false
 
+[[bench]]
+name = "store_benchmarks"
+harness = false
+
+[[bench]]
+name = "cache_benchmarks"
+harness = false
+
+[[bench]]
+name = "access_control_benchmarks"
+harness = false
+
 [workspace]
 members = [
     "guardian-db-derive",
