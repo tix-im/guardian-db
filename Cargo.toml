@@ -361,6 +361,15 @@ name = "odm_benchmark"
 harness = false
 required-features = ["odm"]
 
+# Benchmark suite (docs/BENCHMARKS.md). Shared fixtures live in benches/common/.
+[[bench]]
+name = "serialization_benchmarks"
+harness = false
+
+[[bench]]
+name = "crypto_benchmarks"
+harness = false
+
 [workspace]
 members = [
     "guardian-db-derive",
