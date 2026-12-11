@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Benchmark suite** ([#7](https://github.com/wmaslonek/guardian-db/issues/7)): criterion benches for the stores, caches, access controllers, sync, replication, SQL, pgwire, Supabase gateway, vector index and compute; instruction-count benches for a CI regression gate; and `guardian-bench`, an unpublished workspace tool that runs mixed workloads and multi-node replication scenarios and compares results. See `docs/BENCHMARKS.md`. Replaces the deprecated `iroh_gossipsub_performance` bench.
+### Fixed
+- **Building a vector index could hang forever.** `hnsw_rs` 0.3.4 and 0.3.5 can deadlock when points are inserted in parallel, which `CREATE INDEX ... USING hnsw` and index rebuilds do. `hnsw_rs` is now pinned to the upstream commit that fixes it, because no fixed release is published yet. The same commit links neighbours on the correct layer, so fewer rows are missed by a search. Existing index snapshots still load.
 
 ## [0.20.26] - 2026-07-31
 

@@ -196,7 +196,10 @@ ort = { version = "=2.0.0-rc.10", default-features = false, optional = true }  #
 tokenizers = { version = "0.23.1", default-features = false, features = ["onig"], optional = true } # `embedding-onnx`
 
 # Vector search: `vector-index`
-hnsw_rs = { version = "0.3", default-features = false, optional = true }
+# Pinned to upstream master: crates.io has nothing newer than 0.3.5, which can deadlock in
+# a parallel insert (jean-pierreBoth/hnswlib-rs#43). Return to a plain version
+# requirement once 0.3.6 is published.
+hnsw_rs = { version = "0.3.6", git = "https://github.com/jean-pierreBoth/hnswlib-rs", rev = "3669dc6ecee50f9cb4faa46b4439042fce30aa80", default-features = false, optional = true }
 
 [dev-dependencies]
 tempfile = "3.21.0"
