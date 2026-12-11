@@ -81,7 +81,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 1. Start a local Iroh node, persisting its state under `--path`.
-    let client = IrohClient::new(ClientConfig::development().with_data_path(&data_path)).await?;
+    //    `development()` disables n0 relay/discovery; the gateway should stay reachable
+    //    by remote peers, so keep it on explicitly.
+    let mut config = ClientConfig::development().with_data_path(&data_path);
+    config.enable_discovery_n0 = true;
+    let client = IrohClient::new(config).await?;
     let node_id = client.id().await?.id;
 
     // 2. Open a GuardianDB whose documents live on that Iroh node.

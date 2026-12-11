@@ -17,6 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Upgrade all peers of a store together.** Peers on 0.20.26 or older do not recognize records written in the new form, and their own writes can still remove bare-key records.
 - **`IrohClient::shutdown` did nothing**, so writes made in the last moments before a clean shutdown could be lost. It now shuts the backend down, which commits pending writes and releases the node's files.
 - **Permissions of `guardian` access controllers were lost.** They went to a placeholder log that is neither persisted nor replicated; they are now records of the backing key-value store, and a controller recreated under the same name finds them again.
+### Fixed
+- **`ClientConfig::port`, `enable_discovery_n0` and `enable_discovery_mdns` are now honoured.** `IrohBackend` used to build every endpoint with iroh's `N0` preset plus mDNS on an ephemeral port, whatever the configuration said, so even `ClientConfig::testing()` / `offline()` nodes connected to the n0.computer relays, published to Pkarr and advertised on the LAN. The endpoint is now built from the configuration:
+  - `enable_discovery_n0 = false` → no relay and no DNS/Pkarr address lookup (the relay has no switch of its own and follows this flag). With `enable_discovery_mdns = false` as well, gateway port mapping is skipped too and the node is fully hermetic: it only talks to peers registered with `IrohClient::add_node_addr`.
+  - `port != 0` → the endpoint binds that UDP port (IPv4 required, IPv6 best effort). A busy port logs a warning and falls back to an ephemeral port, so a second node on the same host still starts.
+  - `ClientConfig::default()` behaves exactly as before.
+
+### Changed
+- **Behaviour change for presets that turn discovery off.** `ClientConfig::development()` (mDNS only) no longer has relay or global lookup, and `ClientConfig::production()` now actually binds its configured port 4001. Callers that used `development()` but need to be reachable across the internet must set `enable_discovery_n0 = true`; the `guardian-supabase` binary and the `postgres_iroh_gateway` example do so.
 
 ## [0.20.26] - 2026-07-31
 

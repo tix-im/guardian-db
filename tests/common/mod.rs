@@ -4,7 +4,7 @@ use guardian_db::guardian::core::NewGuardianDBOptions;
 use guardian_db::p2p::network::client::IrohClient;
 use guardian_db::p2p::network::config::ClientConfig;
 use iroh::{EndpointAddr as NodeAddr, TransportAddr};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use tempfile::TempDir;
 
@@ -95,7 +95,11 @@ impl TestNode {
         self.temp_dir.path().to_path_buf()
     }
 
-    /// Obtém o NodeAddr deste nó para compartilhar com outros peers
+    /// Obtém o NodeAddr deste nó para compartilhar com outros peers.
+    ///
+    /// Test nodes run without relay or discovery (`ClientConfig::testing()`), so the
+    /// address must be directly dialable: sockets bound on the unspecified address
+    /// (`0.0.0.0` / `[::]`) are advertised as loopback.
     #[allow(dead_code)]
     pub async fn get_node_addr(&self) -> Result<NodeAddr, Box<dyn std::error::Error>> {
         let node_id = self.iroh.node_id();
@@ -104,12 +108,25 @@ impl TestNode {
             .addresses
             .iter()
             .filter_map(|addr| addr.parse().ok())
+            .map(dialable)
             .collect();
         Ok(NodeAddr::from_parts(
             node_id,
             addrs.into_iter().map(TransportAddr::Ip),
         ))
     }
+}
+
+/// Rewrites an unspecified bind address to the matching loopback address.
+fn dialable(mut socket: SocketAddr) -> SocketAddr {
+    if socket.ip().is_unspecified() {
+        socket.set_ip(if socket.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        });
+    }
+    socket
 }
 
 /// Conecta dois nós estabelecendo conexões de rede completas

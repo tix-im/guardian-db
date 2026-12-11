@@ -547,6 +547,48 @@ impl IrohBackend {
         Ok(secret_key)
     }
 
+    /// Builds the endpoint builder for this node from its [`ClientConfig`].
+    ///
+    /// With `enable_discovery_n0` the N0 preset is used unchanged (n0.computer relays plus
+    /// DNS/Pkarr address lookup). Without it the endpoint has no relay and no global address
+    /// lookup, and the optional net-report probes are switched off; if mDNS is disabled as
+    /// well, gateway port mapping (UPnP/PCP/NAT-PMP) is skipped too, so the node generates no
+    /// traffic beyond the peers it dials. `port` overrides `config.port` so the caller can
+    /// retry on an ephemeral port.
+    fn endpoint_builder(&self, port: u16) -> Result<iroh::endpoint::Builder> {
+        use iroh::endpoint::{BindOpts, NetReportConfig, PortmapperConfig, presets};
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        let invalid = |e: iroh::endpoint::InvalidSocketAddr| {
+            GuardianError::Other(format!("Invalid endpoint bind address: {}", e))
+        };
+
+        let mut builder = if self.config.enable_discovery_n0 {
+            Endpoint::builder(presets::N0)
+        } else {
+            let mut builder =
+                Endpoint::builder(presets::Minimal).net_report_config(NetReportConfig::minimal());
+            if !self.config.enable_discovery_mdns {
+                builder = builder.portmapper_config(PortmapperConfig::Disabled);
+            }
+            builder
+        };
+        builder = builder.secret_key(self.secret_key.clone());
+
+        if port != 0 {
+            builder = builder
+                .bind_addr((Ipv4Addr::UNSPECIFIED, port))
+                .map_err(invalid)?
+                // IPv6 is best effort: hosts without it must still come up on IPv4.
+                .bind_addr_with_opts(
+                    (Ipv6Addr::UNSPECIFIED, port),
+                    BindOpts::default().set_is_required(false),
+                )
+                .map_err(invalid)?;
+        }
+        Ok(builder)
+    }
+
     /// Initializes the embedded Iroh node.
     async fn initialize_node(&self) -> Result<()> {
         debug!("Initializing Iroh node with FsStore for persistence...");
@@ -568,25 +610,49 @@ impl IrohBackend {
             *store_lock = Some(StoreType::Fs(fs_store));
         }
 
-        // Initialize the Endpoint for P2P communication with native address lookup services.
-        // Iroh 1.0 uses the N0 preset, which enables DNS + Pkarr discovery via n0.computer (global).
-        // Local mDNS discovery (LAN) is added after binding via iroh-mdns-address-lookup.
-        let endpoint = Endpoint::builder(iroh::endpoint::presets::N0)
-            .secret_key(self.secret_key.clone())
-            .bind()
-            .await
-            .map_err(|e| GuardianError::Other(format!("Error initializing Endpoint: {}", e)))?;
+        // Initialize the Endpoint for P2P communication, honouring `ClientConfig`:
+        // - `enable_discovery_n0`: the N0 preset (n0.computer relays + DNS/Pkarr address
+        //   lookup). Off means no relay and no global lookup, so the node only talks to
+        //   peers it is given explicit addresses for (or finds through mDNS).
+        // - `port`: a fixed UDP port (0 = ephemeral).
+        // - `enable_discovery_mdns`: LAN discovery, added after binding.
+        let port = self.config.port;
+        let endpoint = match self.endpoint_builder(port)?.bind().await {
+            Ok(endpoint) => endpoint,
+            Err(e) if port != 0 => {
+                // A fixed port is a rendezvous convenience, not a correctness requirement:
+                // a second node on the same host must still start.
+                warn!(
+                    port,
+                    error = %e,
+                    "Configured port unavailable, falling back to an ephemeral port"
+                );
+                self.endpoint_builder(0)?.bind().await.map_err(|e| {
+                    GuardianError::Other(format!("Error initializing Endpoint: {}", e))
+                })?
+            }
+            Err(e) => {
+                return Err(GuardianError::Other(format!(
+                    "Error initializing Endpoint: {}",
+                    e
+                )));
+            }
+        };
 
         // mDNS discovery on the local network (LAN), equivalent to the former discovery_local_network().
-        match MdnsAddressLookup::builder().build(endpoint.id()) {
-            Ok(mdns) => match endpoint.address_lookup() {
-                Ok(services) => {
-                    services.add(mdns);
-                    debug!("Local mDNS discovery (LAN) enabled");
-                }
-                Err(e) => warn!("Address lookup unavailable for mDNS: {}", e),
-            },
-            Err(e) => warn!("Could not start local mDNS discovery: {}", e),
+        if self.config.enable_discovery_mdns {
+            match MdnsAddressLookup::builder().build(endpoint.id()) {
+                Ok(mdns) => match endpoint.address_lookup() {
+                    Ok(services) => {
+                        services.add(mdns);
+                        debug!("Local mDNS discovery (LAN) enabled");
+                    }
+                    Err(e) => warn!("Address lookup unavailable for mDNS: {}", e),
+                },
+                Err(e) => warn!("Could not start local mDNS discovery: {}", e),
+            }
+        } else {
+            debug!("Local mDNS discovery (LAN) disabled by configuration");
         }
 
         // Store the endpoint.
