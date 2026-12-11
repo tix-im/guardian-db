@@ -121,9 +121,5 @@ strategy:
 ```
 
 ### Performance Benchmarks
-Add benchmark running to CI:
-
-```yaml
-- name: Run benchmarks
-  run: cargo bench --all-features
-```
+`benchmarks.yml` runs the benchmark suite: a smoke run and an instruction-count check on pull
+requests, and the full suite weekly. See [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md).
