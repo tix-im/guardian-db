@@ -12,6 +12,8 @@ publish = false
 [features]
 sql = ["guardian-db/sql"]
 pgwire = ["sql", "guardian-db/pgwire", "dep:tokio-postgres"]
+# Graph and vector store workloads, which exist only in this fork of guardian-db.
+fork-stores = []
 # Instruction-count benches (`cg_*`). They need valgrind and a gungraun-runner binary of
 # exactly the pinned version, so nothing builds them by default.
 callgrind = ["dep:gungraun"]
@@ -37,6 +39,7 @@ gungraun = { version = "=0.20.0", optional = true }
 
 [dev-dependencies]
 base64 = "0.23.0"
+ed25519-dalek = "2.2.0"
 
 [[bench]]
 name = "cg_serialization"
@@ -57,3 +60,8 @@ required-features = ["callgrind"]
 name = "cg_sql"
 harness = false
 required-features = ["callgrind", "sql"]
+
+[[bench]]
+name = "cg_fork_entry_signing"
+harness = false
+required-features = ["callgrind", "fork-stores"]

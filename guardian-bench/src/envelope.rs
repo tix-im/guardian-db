@@ -186,6 +186,7 @@ impl BuildInfo {
         let mut features = Vec::new();
         for (enabled, name) in [
             (cfg!(feature = "callgrind"), "callgrind"),
+            (cfg!(feature = "fork-stores"), "fork-stores"),
             (cfg!(feature = "pgwire"), "pgwire"),
             (cfg!(feature = "sql"), "sql"),
         ] {

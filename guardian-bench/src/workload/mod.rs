@@ -7,6 +7,8 @@
 pub mod document;
 pub mod driver;
 pub mod eventlog;
+#[cfg(feature = "fork-stores")]
+pub mod graph;
 pub mod keys;
 pub mod kv;
 pub mod mix;
@@ -15,6 +17,8 @@ pub mod noop;
 pub mod pgwire;
 #[cfg(feature = "sql")]
 pub mod sql;
+#[cfg(feature = "fork-stores")]
+pub mod vector;
 
 use crate::cli::parse_duration;
 use crate::common::node::{BenchNode, NodeOptions};
@@ -100,6 +104,12 @@ pub enum Kind {
     SqlReplicated,
     /// SQL over the PostgreSQL wire protocol (feature `pgwire`).
     Pgwire,
+    /// `GuardianDB::graph`.
+    #[cfg(feature = "fork-stores")]
+    Graph,
+    /// `GuardianDB::vector`.
+    #[cfg(feature = "fork-stores")]
+    Vector,
 }
 
 impl Kind {
@@ -127,6 +137,10 @@ impl Kind {
             Self::Eventlog => knobs::pick(50, 500, 2_000),
             Self::Sql | Self::Pgwire => knobs::pick(200, 2_000, 10_000),
             Self::SqlReplicated => knobs::pick(50, 500, 2_000),
+            #[cfg(feature = "fork-stores")]
+            Self::Graph => knobs::pick(25, 250, 1_000),
+            #[cfg(feature = "fork-stores")]
+            Self::Vector => knobs::pick(100, 1_000, 10_000),
         };
         let bound = match self {
             Self::Noop => knobs::pick(
@@ -135,6 +149,9 @@ impl Kind {
                 Bound::Duration(RUN),
             ),
             Self::Eventlog => knobs::pick(Bound::Ops(100), Bound::Ops(2_000), Bound::Ops(5_000)),
+            // An oplog like the event log's.
+            #[cfg(feature = "fork-stores")]
+            Self::Graph => knobs::pick(Bound::Ops(100), Bound::Ops(2_000), Bound::Ops(5_000)),
             _ => knobs::pick(
                 Bound::Ops(200),
                 Bound::Duration(RUN),
@@ -256,6 +273,10 @@ pub fn run(context: &Context, args: &WorkloadArgs) -> Result<Outcome> {
             Kind::SqlReplicated => run_kind::<sql::Replicated>(context, args).await,
             #[cfg(feature = "pgwire")]
             Kind::Pgwire => run_kind::<pgwire::PgWire>(context, args).await,
+            #[cfg(feature = "fork-stores")]
+            Kind::Graph => run_kind::<graph::Graph>(context, args).await,
+            #[cfg(feature = "fork-stores")]
+            Kind::Vector => run_kind::<vector::Vectors>(context, args).await,
             #[allow(unreachable_patterns)]
             kind => Err(format!(
                 "this guardian-bench was built without the cargo feature for `{}`",
