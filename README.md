@@ -5,7 +5,7 @@
 
 [![Discord](https://img.shields.io/discord/1410233136846995519?label=chat&logo=discord&logoColor=white&style=flat-square&color=7289DA)](https://discord.gg/Ezzk8PnGR5)
 ![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)
-![Rust](https://img.shields.io/badge/rust-1.97.0+-orange.svg)
+![Rust](https://img.shields.io/badge/rust-1.93+-orange.svg)
 ![Version](https://img.shields.io/badge/version-0.20.26-brightgreen.svg)
 [![codecov](https://codecov.io/github/wmaslonek/guardian-db/branch/main/graph/badge.svg?token=AKOZE17VN8)](https://codecov.io/github/wmaslonek/guardian-db)
 
@@ -36,6 +36,22 @@ at storage, it runs your business logic on the network too.
 - **[Guardian Sentinel](#introducing-guardian-sentinel-tui):** a terminal UI to inspect, manage and monitor a live database.
 - **[Optional ODM](#optional-odm-and-collection-api):** TypeORM/Mongoose-style models, collections and indexes over the document store.
 - **Encryption:** opt-in payload codecs and an encrypted keystore for confidentiality even from replica holders.
+
+## tixim integration (this fork)
+
+This is the `poelzi/guardian-db` fork consumed by tixim as a git-pinned
+dependency (spec `064-guardian-db-primitive`). Branch `tixim-integration`,
+forked from upstream `v0.19.0` and kept in sync via periodic merges
+(currently synced through `v0.20.26`). Fork-local deltas on top of upstream:
+
+- **MSRV**: `rust-version` lowered `1.97.0` → `1.93`. Validated: full
+  `cargo check` and the complete test suite (857/857 passed, 5 expected
+  skips) run green on rustc 1.93.1. No 1.94+ language features are used.
+- **Dependency hygiene**: `tempfile` → dev-dependencies (test-only);
+  `ratatui` → optional behind the `sentinel` feature (only the
+  `guardian-sentinel` panel binary and the `p2p_chat_tui` example use it).
+
+Baseline test results and consumer notes: [`TIXIM-BASELINE.md`](TIXIM-BASELINE.md).
 
 ## Powered by Iroh
 
@@ -812,7 +828,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Development
 
-**Prerequisites:** Rust 1.97+ (edition 2024) and Git.
+**Prerequisites:** Rust 1.93+ (edition 2024) and Git.
 
 ```bash
 git clone https://github.com/wmaslonek/guardian-db.git
