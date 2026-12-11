@@ -12,7 +12,7 @@ use crate::stores::operation::Operation;
 use crate::stores::payload_codec::{RecordCtx, SharedPayloadCodec, codec_or_identity};
 use crate::traits::{KeyValueStore, NewStoreOptions, Store, StoreIndex, TracerWrapper};
 use bytes::Bytes;
-use iroh_docs::{AuthorId, Capability, api::Doc, store::Query};
+use iroh_docs::{AuthorId, Capability, api::Doc};
 use opentelemetry::trace::{TracerProvider, noop::NoopTracerProvider};
 use parking_lot::RwLock;
 use std::collections::HashMap;
@@ -103,21 +103,12 @@ async fn refresh_kv_index(
     client: &Arc<crate::p2p::network::client::IrohClient>,
     index: &Arc<KeyValueIndex>,
 ) -> Result<usize> {
-    let entries = docs
-        .get_many(doc, Query::single_latest_per_key().build())
-        .await?;
+    let entries = docs.live_records(doc).await?;
 
     index.clear_all();
     let mut count = 0;
 
-    for entry in &entries {
-        let key = String::from_utf8_lossy(entry.key()).to_string();
-
-        // Entries with content_len == 0 are deletion markers.
-        if entry.content_len() == 0 {
-            continue;
-        }
-
+    for (key, entry) in entries {
         // Read the content bytes via the blob store using the content_hash.
         let hash_str = entry.content_hash().to_hex();
         match client.cat_bytes(&hash_str).await {
@@ -195,7 +186,7 @@ impl StoreIndex for KeyValueIndex {
 /// # Architecture
 ///
 /// - **Backend**: iroh-docs (Willow range-based reconciliation)
-/// - **Write**: `doc.set_bytes()` / `doc.del()` via WillowDocs
+/// - **Write**: `put_record()` / `delete_record()` via WillowDocs
 /// - **Read**: iroh-docs query + byte fetch via the blob store
 /// - **Sync**: Automatic via Willow (no manual gossip heads)
 /// - **Local index**: In-memory HashMap mirroring the iroh-docs state
@@ -356,7 +347,7 @@ impl Store for GuardianDBKeyValue {
         self.access_controller.as_ref()
     }
 
-    /// Translates an Operation into iroh-docs operations (set_bytes/del).
+    /// Translates an Operation into iroh-docs operations (put_record/delete_record).
     /// Returns a synthetic Entry for compatibility with the Store trait.
     async fn add_operation(
         &self,
@@ -375,10 +366,10 @@ impl Store for GuardianDBKeyValue {
                 // codec exactly like put_impl does.
                 let stored = self.encode_value(&key, op.value().to_vec())?;
                 self.docs
-                    .set_bytes(
+                    .put_record(
                         &self.doc_handle,
                         self.author_id,
-                        Bytes::from(key.clone().into_bytes()),
+                        &key,
                         Bytes::from(stored.clone()),
                     )
                     .await?;
@@ -388,11 +379,7 @@ impl Store for GuardianDBKeyValue {
             }
             "DEL" => {
                 self.docs
-                    .del(
-                        &self.doc_handle,
-                        self.author_id,
-                        Bytes::from(key.clone().into_bytes()),
-                    )
+                    .delete_record(&self.doc_handle, self.author_id, &key)
                     .await?;
 
                 // Update the local index.
@@ -688,7 +675,7 @@ impl GuardianDBKeyValue {
 
     /// Adds or updates a value for a specific key.
     ///
-    /// Writes directly to the iroh-docs document via `set_bytes()`.
+    /// Writes directly to the iroh-docs document via `put_record()`.
     /// The value is stored in the blob store and referenced by the document.
     /// Synchronization with other peers is automatic via Willow.
     #[instrument(level = "debug", skip(self, value))]
@@ -711,10 +698,10 @@ impl GuardianDBKeyValue {
 
         // Write to the iroh-docs document.
         self.docs
-            .set_bytes(
+            .put_record(
                 &self.doc_handle,
                 self.author_id,
-                Bytes::from(key.as_bytes().to_vec()),
+                key,
                 Bytes::from(stored.clone()),
             )
             .await
@@ -736,7 +723,7 @@ impl GuardianDBKeyValue {
 
     /// Removes the value associated with a specific key.
     ///
-    /// Removes the key from the iroh-docs document via `del()`.
+    /// Removes the key from the iroh-docs document via `delete_record()`.
     /// The deletion is propagated to other peers automatically via Willow.
     #[instrument(level = "debug", skip(self))]
     pub async fn delete_impl(&self, key: &str) -> Result<Operation> {
@@ -752,13 +739,8 @@ impl GuardianDBKeyValue {
         }
 
         // Remove from the iroh-docs document.
-        let deleted = self
-            .docs
-            .del(
-                &self.doc_handle,
-                self.author_id,
-                Bytes::from(key.as_bytes().to_vec()),
-            )
+        self.docs
+            .delete_record(&self.doc_handle, self.author_id, key)
             .await
             .map_err(|e| {
                 GuardianError::Store(format!("Error deleting key '{}' in iroh-docs: {}", key, e))
@@ -767,10 +749,7 @@ impl GuardianDBKeyValue {
         // Update the local index immediately.
         self.index.remove(key);
 
-        debug!(
-            "DEL key='{}' ({} entries removed) via iroh-docs",
-            key, deleted
-        );
+        debug!("DEL key='{}' via iroh-docs", key);
 
         Ok(Operation::new(
             Some(key.to_string()),

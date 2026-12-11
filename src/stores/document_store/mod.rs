@@ -16,7 +16,7 @@ use crate::traits::{
     TracerWrapper,
 };
 use bytes::Bytes;
-use iroh_docs::{AuthorId, Capability, api::Doc, store::Query};
+use iroh_docs::{AuthorId, Capability, api::Doc};
 use opentelemetry::trace::{TracerProvider, noop::NoopTracerProvider};
 use parking_lot::RwLock;
 use serde_json::{Map, Value};
@@ -98,20 +98,12 @@ async fn refresh_doc_index(
     client: &Arc<IrohClient>,
     index: &Arc<DocumentStoreIndex>,
 ) -> Result<usize> {
-    let entries = docs
-        .get_many(doc, Query::single_latest_per_key().build())
-        .await?;
+    let entries = docs.live_records(doc).await?;
 
     index.clear_all();
     let mut count = 0;
 
-    for entry in &entries {
-        let key = String::from_utf8_lossy(entry.key()).to_string();
-
-        if entry.content_len() == 0 {
-            continue;
-        }
-
+    for (key, entry) in entries {
         let hash_str = entry.content_hash().to_hex();
         match client.cat_bytes(&hash_str).await {
             Ok(value) => {
@@ -185,7 +177,7 @@ impl StoreIndex for DocumentStoreIndex {
 /// # Architecture
 ///
 /// - **Backend**: iroh-docs (Willow range-based reconciliation)
-/// - **Write**: `doc.set_bytes()` / `doc.del()` via WillowDocs
+/// - **Write**: `put_record()` / `delete_record()` via WillowDocs
 /// - **Read**: Local in-memory index mirroring the iroh-docs state
 /// - **Sync**: Automatic via Willow (no manual gossip heads)
 /// - **Local index**: In-memory HashMap mirroring the iroh-docs state
@@ -333,7 +325,7 @@ impl Store for GuardianDBDocumentStore {
         self.access_controller.as_ref()
     }
 
-    /// Translates an Operation into iroh-docs operations (set_bytes/del).
+    /// Translates an Operation into iroh-docs operations (put_record/delete_record).
     /// Returns a synthetic Entry for compatibility with the Store trait.
     async fn add_operation(
         &self,
@@ -351,10 +343,10 @@ impl Store for GuardianDBDocumentStore {
                 // codec exactly like the other write paths.
                 let stored = self.encode_value(&key, op.value().to_vec())?;
                 self.docs
-                    .set_bytes(
+                    .put_record(
                         &self.doc_handle,
                         self.author_id,
-                        Bytes::from(key.clone().into_bytes()),
+                        &key,
                         Bytes::from(stored.clone()),
                     )
                     .await?;
@@ -362,11 +354,7 @@ impl Store for GuardianDBDocumentStore {
             }
             "DEL" => {
                 self.docs
-                    .del(
-                        &self.doc_handle,
-                        self.author_id,
-                        Bytes::from(key.clone().into_bytes()),
-                    )
+                    .delete_record(&self.doc_handle, self.author_id, &key)
                     .await?;
                 self.index.remove(&key);
             }
@@ -947,10 +935,10 @@ impl GuardianDBDocumentStore {
 
         // Write directly to iroh-docs (Willow handles sync).
         self.docs
-            .set_bytes(
+            .put_record(
                 &self.doc_handle,
                 self.author_id,
-                Bytes::from(key.clone().into_bytes()),
+                &key,
                 Bytes::from(stored.clone()),
             )
             .await
@@ -980,13 +968,8 @@ impl GuardianDBDocumentStore {
         }
 
         // Remove from iroh-docs (Willow handles sync).
-        let deleted = self
-            .docs
-            .del(
-                &self.doc_handle,
-                self.author_id,
-                Bytes::from(document_id.as_bytes().to_vec()),
-            )
+        self.docs
+            .delete_record(&self.doc_handle, self.author_id, document_id)
             .await
             .map_err(|e| {
                 GuardianError::Store(format!(
@@ -998,10 +981,7 @@ impl GuardianDBDocumentStore {
         // Update the local index immediately.
         self.index.remove(document_id);
 
-        debug!(
-            "DEL key='{}' ({} entries removed) via iroh-docs",
-            document_id, deleted
-        );
+        debug!("DEL key='{}' via iroh-docs", document_id);
 
         Ok(Operation::new(
             Some(document_id.to_string()),
@@ -1012,7 +992,7 @@ impl GuardianDBDocumentStore {
 
     /// `&self` variant of [`put`](Self::put), for callers holding a shared reference
     /// (e.g. the admin RPC over `Arc<dyn Store>`). The write path is interior-mutable
-    /// (iroh-docs `set_bytes` + the index's own locking), so no `&mut self` is needed.
+    /// (iroh-docs `put_record` + the index's own locking), so no `&mut self` is needed.
     #[instrument(level = "debug", skip(self, document))]
     pub async fn put_impl(&self, document: Document) -> Result<Operation> {
         self.ensure_writable()?;
@@ -1023,10 +1003,10 @@ impl GuardianDBDocumentStore {
         let stored = self.encode_value(&key, data.clone())?;
 
         self.docs
-            .set_bytes(
+            .put_record(
                 &self.doc_handle,
                 self.author_id,
-                Bytes::from(key.clone().into_bytes()),
+                &key,
                 Bytes::from(stored.clone()),
             )
             .await
@@ -1052,11 +1032,7 @@ impl GuardianDBDocumentStore {
         }
 
         self.docs
-            .del(
-                &self.doc_handle,
-                self.author_id,
-                Bytes::from(document_id.as_bytes().to_vec()),
-            )
+            .delete_record(&self.doc_handle, self.author_id, document_id)
             .await
             .map_err(|e| {
                 GuardianError::Store(format!(
@@ -1119,14 +1095,14 @@ impl GuardianDBDocumentStore {
             to_add.push((key, data));
         }
 
-        // Each document is an individual set_bytes (iroh-docs has no batch API).
+        // Each document is an individual put_record (iroh-docs has no batch API).
         for (key, data) in &to_add {
             let stored = self.encode_value(key, data.clone())?;
             self.docs
-                .set_bytes(
+                .put_record(
                     &self.doc_handle,
                     self.author_id,
-                    Bytes::from(key.clone().into_bytes()),
+                    key,
                     Bytes::from(stored.clone()),
                 )
                 .await

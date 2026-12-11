@@ -32,6 +32,7 @@ pub mod docs;
 pub mod gossip;
 pub mod key_synchronizer;
 pub mod networking_metrics;
+mod record_key;
 pub mod ticket_exchange;
 
 // Optimization modules.

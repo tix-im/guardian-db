@@ -20,7 +20,35 @@ impl TestNode {
     /// Cria um novo nó de teste isolado
     pub async fn new(node_name: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let temp_dir = TempDir::new()?;
-        let data_path = temp_dir.path().join(node_name);
+        let (db, iroh) = Self::open_at(node_name, temp_dir.path()).await?;
+        Ok(TestNode { db, iroh, temp_dir })
+    }
+
+    /// Executa `phase` num runtime próprio, sobre um nó aberto em `dir`, e encerra
+    /// ambos. Chamadas sucessivas com o mesmo `dir` simulam reinícios do processo:
+    /// só o fim do runtime encerra as tarefas que mantêm os arquivos abertos.
+    #[allow(dead_code)]
+    pub fn run_once<F: Future<Output = ()>>(
+        dir: &std::path::Path,
+        phase: impl FnOnce(std::sync::Arc<GuardianDB>) -> F,
+    ) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let (db, iroh) = Self::open_at("node", dir).await.expect("open node");
+            let db = std::sync::Arc::new(db);
+            phase(db.clone()).await;
+            db.base().close().await.expect("close database");
+            iroh.shutdown().await.expect("shut down iroh");
+        });
+        runtime.shutdown_timeout(std::time::Duration::from_secs(10));
+    }
+
+    /// Abre um nó sobre os dados em `dir`.
+    async fn open_at(
+        node_name: &str,
+        dir: &std::path::Path,
+    ) -> Result<(GuardianDB, IrohClient), Box<dyn std::error::Error>> {
+        let data_path = dir.join(node_name);
 
         // Configuração para teste - usa configuração de teste simples
         let mut iroh_config = ClientConfig::testing();
@@ -38,7 +66,7 @@ impl TestNode {
 
         let db = GuardianDB::new(iroh.clone(), Some(db_options)).await?;
 
-        Ok(TestNode { db, iroh, temp_dir })
+        Ok((db, iroh))
     }
 
     /// Cria um nó com configuração customizada
