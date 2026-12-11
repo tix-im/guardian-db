@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 
 // Import IrohBackend to access Docs.
-use super::IrohBackend;
+use super::{IrohBackend, record_key};
 
 /// iroh-docs client that manages documents and authors.
 ///
@@ -237,7 +237,39 @@ impl WillowDocs {
         }
     }
 
-    /// Sets a value for a key in a document.
+    /// Stores `value` as the record `key`, touching no other record.
+    ///
+    /// Stores must use this (with [`delete_record`](Self::delete_record) and
+    /// [`live_records`](Self::live_records)) rather than
+    /// [`set_bytes`](Self::set_bytes), which also removes every entry whose key
+    /// starts with the written one.
+    pub async fn put_record(
+        &self,
+        doc: &Doc,
+        author_id: AuthorId,
+        key: &str,
+        value: impl Into<Bytes>,
+    ) -> Result<iroh_blobs::Hash> {
+        self.set_bytes(doc, author_id, record_key::encode(key), value)
+            .await
+    }
+
+    /// Deletes the record `key`, touching no other record.
+    pub async fn delete_record(&self, doc: &Doc, author_id: AuthorId, key: &str) -> Result<()> {
+        self.del(doc, author_id, record_key::encode(key)).await?;
+        Ok(())
+    }
+
+    /// The newest entry of every record that is not deleted, by record key.
+    pub async fn live_records(&self, doc: &Doc) -> Result<Vec<(String, Entry)>> {
+        let query = Query::single_latest_per_key().include_empty().build();
+        Ok(record_key::newest_records(self.get_many(doc, query).await?))
+    }
+
+    /// Sets a value for a raw key in a document.
+    ///
+    /// **Also removes every older entry of `author_id` whose key starts with
+    /// `key`.** Use [`put_record`](Self::put_record) for store records.
     ///
     /// # Arguments
     /// * `doc` - Reference to the document
@@ -274,7 +306,9 @@ impl WillowDocs {
         }
     }
 
-    /// Removes a key from a document.
+    /// Removes a raw key, **and every key that starts with it**, from a document.
+    ///
+    /// Use [`delete_record`](Self::delete_record) for store records.
     ///
     /// # Arguments
     /// * `doc` - Reference to the document

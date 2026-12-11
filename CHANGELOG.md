@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Benchmark suite** ([#7](https://github.com/wmaslonek/guardian-db/issues/7)): criterion benches for the stores, caches, access controllers, sync, replication, SQL, pgwire, Supabase gateway, vector index and compute; instruction-count benches for a CI regression gate; and `guardian-bench`, an unpublished workspace tool that runs mixed workloads and multi-node replication scenarios and compares results. See `docs/BENCHMARKS.md`. Replaces the deprecated `iroh_gossipsub_performance` bench.
 ### Fixed
 - **Building a vector index could hang forever.** `hnsw_rs` 0.3.4 and 0.3.5 can deadlock when points are inserted in parallel, which `CREATE INDEX ... USING hnsw` and index rebuilds do. `hnsw_rs` is now pinned to the upstream commit that fixes it, because no fixed release is published yet. The same commit links neighbours on the correct layer, so fewer rows are missed by a search. Existing index snapshots still load.
+### Fixed
+- **Data loss: writing or deleting a record also removed records whose key starts with the same characters.** iroh-docs drops every older entry of an author whose key has the written key as a prefix, and the `document`, `keyvalue` and `vector` stores used bare keys. Writing `a` removed `ab`; on GuardianDB-backed SQL, an `INSERT`, `UPDATE` or `DELETE` of row `1` removed rows `10` and `11`. The in-memory mirror hid the loss until the store was reloaded or synced. Records now use prefix-free keys (`0xFF <key> 0xFF`).
+  - **Existing data** stays readable without a migration step: both key forms are merged by timestamp, and a record moves to the new form the next time it is written. Records already lost cannot be recovered from the local replica. The superseded bare-key entry of an updated or deleted record stays in the namespace, hidden, so its old content is not freed.
+  - **Upgrade all peers of a store together.** Peers on 0.20.26 or older do not recognize records written in the new form, and their own writes can still remove bare-key records.
+- **`IrohClient::shutdown` did nothing**, so writes made in the last moments before a clean shutdown could be lost. It now shuts the backend down, which commits pending writes and releases the node's files.
+- **Permissions of `guardian` access controllers were lost.** They went to a placeholder log that is neither persisted nor replicated; they are now records of the backing key-value store, and a controller recreated under the same name finds them again.
 
 ## [0.20.26] - 2026-07-31
 

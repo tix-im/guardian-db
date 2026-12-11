@@ -304,6 +304,16 @@ impl EventPermissionDenied {
 }
 
 impl GuardianDB {
+    /// The node's data directory, or `None` for the in-memory default
+    /// (`./GuardianDB/in-memory`, used when no directory was configured).
+    pub fn directory(&self) -> Option<&Path> {
+        if self.directory.as_path() == Path::new("./GuardianDB/in-memory") {
+            None
+        } else {
+            Some(self.directory.as_path())
+        }
+    }
+
     /// High-level constructor that sets up the Keystore and the Identity.
     pub async fn new(
         client_config: Option<ClientConfig>,
@@ -766,6 +776,14 @@ impl GuardianDB {
                 sync_store!(event_log_store, "eventlog");
             }
 
+            // Try to downcast to GraphStore — signed oplog, exchange_heads like EventLogStore.
+            if let Some(graph_store) = store
+                .as_any()
+                .downcast_ref::<crate::stores::graph_store::GuardianDBGraphStore>(
+            ) {
+                sync_store!(graph_store, "graph");
+            }
+
             // KeyValueStore uses iroh-docs (Willow range sync) — no exchange_heads needed.
             if store
                 .as_any()
@@ -776,6 +794,20 @@ impl GuardianDB {
                     peer = %peer_id,
                     store_type = "keyvalue",
                     "[SYNC] KeyValueStore uses iroh-docs Willow sync — automatic sync"
+                );
+                return Ok(());
+            }
+
+            // VectorStore uses iroh-docs (Willow range sync) — no exchange_heads needed.
+            if store
+                .as_any()
+                .downcast_ref::<crate::stores::vector_store::GuardianDBVectorStore>()
+                .is_some()
+            {
+                tracing::info!(
+                    peer = %peer_id,
+                    store_type = "vector",
+                    "[SYNC] VectorStore uses iroh-docs Willow sync — automatic sync"
                 );
                 return Ok(());
             }
@@ -1850,6 +1882,42 @@ impl GuardianDB {
                     >
                 },
             );
+        // Register GraphStore
+        let graph_constructor = Arc::new(
+            |client: Arc<crate::p2p::network::client::IrohClient>,
+             identity: Arc<crate::log::identity::Identity>,
+             address: Box<dyn crate::address::Address>,
+             options: crate::traits::NewStoreOptions| {
+                Box::pin(async move {
+                    use crate::stores::graph_store::GuardianDBGraphStore;
+                    // Convert Box<dyn Address> into Arc<dyn Address + Send + Sync>.
+                    let arc_address: Arc<dyn crate::address::Address + Send + Sync> =
+                        Arc::from(address as Box<dyn crate::address::Address + Send + Sync>);
+
+                    let store = GuardianDBGraphStore::new(client, identity, arc_address, options)
+                        .await
+                        .map_err(|e| crate::guardian::error::GuardianError::Store(e.to_string()))?;
+
+                    Ok(Box::new(store)
+                        as Box<
+                            dyn crate::traits::Store<Error = crate::guardian::error::GuardianError>,
+                        >)
+                })
+                    as Pin<
+                        Box<
+                            dyn std::future::Future<
+                                    Output = crate::guardian::error::Result<
+                                        Box<
+                                            dyn crate::traits::Store<
+                                                    Error = crate::guardian::error::GuardianError,
+                                                >,
+                                        >,
+                                    >,
+                                > + Send,
+                        >,
+                    >
+            },
+        );
         // Registra KeyValueStore
         let keyvalue_constructor = Arc::new(
             |client: Arc<crate::p2p::network::client::IrohClient>,
@@ -1864,6 +1932,46 @@ impl GuardianDB {
 
                     let store =
                         GuardianDBKeyValue::new(client, identity, arc_address, Some(options))
+                            .await
+                            .map_err(|e| {
+                                crate::guardian::error::GuardianError::Store(e.to_string())
+                            })?;
+
+                    Ok(Box::new(store)
+                        as Box<
+                            dyn crate::traits::Store<Error = crate::guardian::error::GuardianError>,
+                        >)
+                })
+                    as Pin<
+                        Box<
+                            dyn std::future::Future<
+                                    Output = crate::guardian::error::Result<
+                                        Box<
+                                            dyn crate::traits::Store<
+                                                    Error = crate::guardian::error::GuardianError,
+                                                >,
+                                        >,
+                                    >,
+                                > + Send,
+                        >,
+                    >
+            },
+        );
+
+        // Register VectorStore
+        let vector_constructor = Arc::new(
+            |client: Arc<crate::p2p::network::client::IrohClient>,
+             identity: Arc<crate::log::identity::Identity>,
+             address: Box<dyn crate::address::Address>,
+             options: crate::traits::NewStoreOptions| {
+                Box::pin(async move {
+                    use crate::stores::vector_store::GuardianDBVectorStore;
+                    // Convert Box<dyn Address> into Arc<dyn Address + Send + Sync>.
+                    let arc_address: Arc<dyn crate::address::Address + Send + Sync> =
+                        Arc::from(address as Box<dyn crate::address::Address + Send + Sync>);
+
+                    let store =
+                        GuardianDBVectorStore::new(client, identity, arc_address, Some(options))
                             .await
                             .map_err(|e| {
                                 crate::guardian::error::GuardianError::Store(e.to_string())
@@ -1932,6 +2040,8 @@ impl GuardianDB {
         // Perform the registrations.
         self.register_store_type("eventlog".to_string(), eventlog_constructor);
         self.register_store_type("keyvalue".to_string(), keyvalue_constructor);
+        self.register_store_type("vector".to_string(), vector_constructor);
+        self.register_store_type("graph".to_string(), graph_constructor);
         self.register_store_type("document".to_string(), document_constructor);
 
         tracing::debug!(
@@ -2172,6 +2282,26 @@ impl GuardianDB {
             });
         }
 
+        // VectorStore — uses the Store trait directly (iroh-docs backend).
+        if let Some(vector_store) = store
+            .as_any()
+            .downcast_ref::<crate::stores::vector_store::GuardianDBVectorStore>()
+        {
+            return vector_store.sync(heads).await.map_err(|e| {
+                GuardianError::Store(format!("Error in VectorStore synchronization: {}", e))
+            });
+        }
+
+        // GraphStore — signed oplog, delegates to the inner BaseStore like EventLogStore.
+        if let Some(graph_store) = store
+            .as_any()
+            .downcast_ref::<crate::stores::graph_store::GuardianDBGraphStore>()
+        {
+            return graph_store.sync(heads).await.map_err(|e| {
+                GuardianError::Store(format!("Error in GraphStore synchronization: {}", e))
+            });
+        }
+
         // DocumentStore - uses automatic iroh-docs Willow sync.
         if store
             .as_any()
@@ -2221,6 +2351,26 @@ impl GuardianDB {
             .downcast_ref::<crate::stores::kv_store::GuardianDBKeyValue>()
         {
             let op_log = kv_store.op_log();
+            let log = op_log.read();
+            return Ok(log.len());
+        }
+
+        // VectorStore — uses the Store trait directly (iroh-docs backend).
+        if let Some(vector_store) = store
+            .as_any()
+            .downcast_ref::<crate::stores::vector_store::GuardianDBVectorStore>()
+        {
+            let op_log = vector_store.op_log();
+            let log = op_log.read();
+            return Ok(log.len());
+        }
+
+        // GraphStore - signed oplog, same shape as EventLogStore/KeyValueStore.
+        if let Some(graph_store) = store
+            .as_any()
+            .downcast_ref::<crate::stores::graph_store::GuardianDBGraphStore>()
+        {
+            let op_log = graph_store.op_log();
             let log = op_log.read();
             return Ok(log.len());
         }
@@ -2356,6 +2506,16 @@ impl GuardianDB {
                 .downcast_ref::<crate::stores::kv_store::GuardianDBKeyValue>()
             {
                 kv_store.access_controller()
+            } else if let Some(vector_store) = store
+                .as_any()
+                .downcast_ref::<crate::stores::vector_store::GuardianDBVectorStore>(
+            ) {
+                vector_store.access_controller()
+            } else if let Some(graph_store) = store
+                .as_any()
+                .downcast_ref::<crate::stores::graph_store::GuardianDBGraphStore>(
+            ) {
+                graph_store.access_controller()
             } else if let Some(doc_store) = store
                 .as_any()
                 .downcast_ref::<crate::stores::document_store::GuardianDBDocumentStore>(
@@ -2958,6 +3118,14 @@ impl GuardianDB {
                     .downcast_ref::<crate::stores::kv_store::GuardianDBKeyValue>()
                 {
                     kv_store.op_log().read().has(head_hash)
+                } else if let Some(vector_store) = store.as_any()
+                    .downcast_ref::<crate::stores::vector_store::GuardianDBVectorStore>()
+                {
+                    vector_store.op_log().read().has(head_hash)
+                } else if let Some(graph_store) = store.as_any()
+                    .downcast_ref::<crate::stores::graph_store::GuardianDBGraphStore>()
+                {
+                    graph_store.op_log().read().has(head_hash)
                 } else if let Some(doc_store) = store.as_any()
                     .downcast_ref::<crate::stores::document_store::GuardianDBDocumentStore>()
                 {

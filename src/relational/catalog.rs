@@ -80,6 +80,11 @@ pub struct Column {
     /// Name of the backing sequence when the column is `serial`/`bigserial`.
     pub identity_sequence: Option<String>,
     pub ordinal: usize,
+    /// Canonical SQL text of a `GENERATED ALWAYS AS (expr) STORED`
+    /// expression (column references unqualified). `None` for ordinary
+    /// columns; defaults so catalogs written before this field keep loading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -503,6 +508,12 @@ pub struct Index {
     /// normalized to lower-case keys.
     #[serde(default)]
     pub with_options: Vec<(String, String)>,
+    /// Canonical key expression of an expression index (RFC 0006: only
+    /// `to_tsvector('<config>'::regconfig, <column>)` under `USING gin`).
+    /// `columns` still names the referenced column, so dropping it cascades.
+    /// `serde(default)` keeps older catalogs loading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1445,6 +1456,7 @@ mod tests {
                     default: None,
                     identity_sequence: None,
                     ordinal: 0,
+                    generated: None,
                 },
                 Column {
                     name: "email".into(),
@@ -1453,6 +1465,7 @@ mod tests {
                     default: None,
                     identity_sequence: None,
                     ordinal: 1,
+                    generated: None,
                 },
             ],
             primary_key: Some(PrimaryKey {

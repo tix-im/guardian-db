@@ -32,6 +32,7 @@ pub mod docs;
 pub mod gossip;
 pub mod key_synchronizer;
 pub mod networking_metrics;
+mod record_key;
 pub mod ticket_exchange;
 
 // Optimization modules.
@@ -746,33 +747,48 @@ impl IrohBackend {
     pub async fn shutdown(&self) -> Result<()> {
         debug!("Starting IrohBackend shutdown");
 
-        // 1. Stop accepting new connections on the endpoint.
-        if let Ok(endpoint_arc) = self.get_endpoint().await {
+        // 1. Force a flush of pending tags before tearing anything down.
+        if (self.pin_ls().await).is_ok() {
+            debug!("Tags listed to force a sync");
+        }
+
+        // 2. Shut the router down. Per iroh, this shuts down every ALPN
+        // ProtocolHandler (gossip, blobs, iroh-docs) and calls Endpoint::close.
+        // Shutting down the iroh-docs handler releases the docs redb database,
+        // which otherwise stays locked and blocks reopening the same data
+        // directory in-process.
+        if let Some(router) = self.router.write().await.take() {
+            if let Err(e) = router.shutdown().await {
+                warn!("Error shutting down router: {}", e);
+            }
+            debug!("Router shut down");
+        } else if let Ok(endpoint_arc) = self.get_endpoint().await {
+            // Fallback for a backend built without a router.
             let endpoint_lock = endpoint_arc.read().await;
             if let Some(endpoint) = endpoint_lock.as_ref() {
-                // Wait a bit for pending operations.
-                tokio::time::sleep(Duration::from_millis(100)).await;
-
-                // Close all active connections.
                 endpoint.close().await;
                 debug!("Endpoint closed");
             }
         }
 
-        // 2. Force a flush of pending tags by performing a read.
-        // This helps ensure the SQLite WAL is synchronized.
-        if (self.pin_ls().await).is_ok() {
-            debug!("Tags listed to force a sync");
+        // 3. Drop the docs, gossip and endpoint handles the backend still holds.
+        let _ = self.docs.write().await.take();
+        let _ = self.gossip.write().await.take();
+        let _ = self.endpoint.write().await.take();
+
+        // 4. Shut the iroh-blobs FsStore actor down, releasing its redb database.
+        if let Some(StoreType::Fs(fs_store)) = self.store.write().await.take() {
+            if let Err(e) = fs_store.shutdown().await {
+                warn!("Error shutting down FsStore: {}", e);
+            }
+            debug!("Blob store shut down");
         }
 
-        // 3. Wait a bit to ensure asynchronous operations finish.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-        // 4. Clear the optimized cache.
+        // 5. Clear the optimized cache.
         let _ = self.optimized_cache.clear().await;
         debug!("Optimized cache cleared");
 
-        // 5. Update the node status.
+        // 6. Update the node status.
         {
             let mut status = self.node_status.write().await;
             status.is_online = false;

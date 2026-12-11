@@ -1087,6 +1087,7 @@ fn synthetic_table_for_view(view: &crate::relational::catalog::View) -> Table {
                 default: None,
                 identity_sequence: None,
                 ordinal: i,
+                generated: None,
             })
             .collect(),
         primary_key: None,

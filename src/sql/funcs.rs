@@ -23,9 +23,42 @@ pub fn is_aggregate(name: &str) -> bool {
     )
 }
 
+/// Named out-of-subset FTS functions must never fall through to unknown-function
+/// resolution (42883), including during generated-expression validation.
+pub(crate) fn unsupported_fts_function(name: &str) -> Option<SqlError> {
+    match name {
+        "phraseto_tsquery"
+        | "websearch_to_tsquery"
+        | "ts_rank_cd"
+        | "setweight"
+        | "ts_delete"
+        | "tsvector_to_array"
+        | "tsquery_phrase"
+        | "ts_rewrite"
+        | "ts_stat"
+        | "querytree"
+        | "ts_lexize"
+        | "get_current_ts_config"
+        | "array_to_tsvector"
+        | "ts_filter"
+        | "ts_parse"
+        | "ts_token_type"
+        | "ts_debug"
+        | "tsvector_update_trigger"
+        | "tsvector_update_trigger_column" => Some(SqlError::FeatureNotSupported(format!(
+            "{name} is not supported (out of the full-text-search subset: to_tsvector, \
+             to_tsquery, plainto_tsquery, ts_rank, ts_headline, length, numnode, strip, @@)"
+        ))),
+        _ => None,
+    }
+}
+
 /// Call a scalar function by lower-cased name with already-evaluated arguments.
 pub fn call_scalar(exec: &Exec, name: &str, args: Vec<SqlValue>) -> Result<SqlValue> {
     use SqlValue::*;
+    if let Some(err) = unsupported_fts_function(name) {
+        return Err(err);
+    }
     let nullable_unary = |f: &dyn Fn(&SqlValue) -> Result<SqlValue>| -> Result<SqlValue> {
         match args.first() {
             Some(SqlValue::Null) | None => Ok(SqlValue::Null),
@@ -251,33 +284,23 @@ pub fn call_scalar(exec: &Exec, name: &str, args: Vec<SqlValue>) -> Result<SqlVa
         "numnode" => crate::sql::fts::fn_numnode(&args)?,
         "strip" => crate::sql::fts::fn_strip(&args)?,
         "ts_headline" => crate::sql::fts::fn_ts_headline(exec, &args)?,
-        // Out-of-subset FTS constructs stay *named*-unsupported: these are
-        // PostgreSQL core functions, so "does not exist" (42883) would be
-        // untruthful — and 42883 is sidecar-routable, which would silently
-        // change semantics per deployment. This arm must stay ahead of the
-        // extension-dispatch fallthrough below.
-        "phraseto_tsquery"
-        | "websearch_to_tsquery"
-        | "ts_rank_cd"
-        | "setweight"
-        | "ts_delete"
-        | "tsvector_to_array"
-        | "tsquery_phrase"
-        | "ts_rewrite"
-        | "ts_stat"
-        | "querytree"
-        | "ts_lexize"
-        | "get_current_ts_config"
-        | "array_to_tsvector"
-        | "ts_filter"
-        | "ts_parse"
-        | "ts_token_type"
-        | "ts_debug"
-        | "tsvector_update_trigger"
-        | "tsvector_update_trigger_column" => {
+        // GuardianDB full-text extras (RFC 0006). Reached here only without
+        // a call site (the evaluator routes them first) or without the
+        // feature — always a *named* rejection, never 42883.
+        #[cfg(feature = "fts-index")]
+        "guardian_fts_match" => crate::sql::fts_index::fn_guardian_fts_match(exec, &args)?,
+        #[cfg(feature = "fts-index")]
+        "guardian_fts_score" => {
+            return Err(SqlError::FeatureNotSupported(
+                "guardian_fts_score is only valid as an expression of a single-table query \
+                 over a full-text (gin) index"
+                    .into(),
+            ));
+        }
+        #[cfg(not(feature = "fts-index"))]
+        "guardian_fts_match" | "guardian_fts_score" => {
             return Err(SqlError::FeatureNotSupported(format!(
-                "{name} is not supported (out of the full-text-search subset: to_tsvector, \
-                 to_tsquery, plainto_tsquery, ts_rank, ts_headline, length, numnode, strip, @@)"
+                "function {name} requires the `fts-index` build feature"
             )));
         }
         // --- Supabase auth helpers (used by row-security policies) ---

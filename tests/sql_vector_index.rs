@@ -464,6 +464,23 @@ async fn updates_and_deletes_are_reflected() {
 }
 
 #[tokio::test]
+async fn delete_then_reinsert_same_pk_is_reflected() {
+    // Re-inserting a deleted primary key restarts its row version at 1, so
+    // the view's `(row id, version)` pairs are unchanged; the index must
+    // still notice the new vector (content-hash fingerprint, not versions).
+    let mut s = session().await;
+    seed(&mut s, 20).await;
+    ok(&mut s, "CREATE INDEX ON items USING hnsw (v)").await;
+    assert_eq!(column(&mut s, TOPK).await, ["0", "1", "2", "3", "4"]);
+    ok(&mut s, "DELETE FROM items WHERE id = 0").await;
+    ok(&mut s, "INSERT INTO items VALUES (0, 'rare', '[100,0,0]')").await;
+    let far = "SELECT id FROM items ORDER BY v <-> '[100,0,0]'::vector LIMIT 1";
+    assert_eq!(assert_matches_exact(&mut s, far).await, ["0"]);
+    let got = assert_matches_exact(&mut s, TOPK).await;
+    assert_eq!(got, ["1", "2", "3", "4", "5"]);
+}
+
+#[tokio::test]
 async fn heavy_deletion_crosses_rebuild_threshold() {
     let mut s = session().await;
     seed(&mut s, 50).await;

@@ -19,6 +19,8 @@ pub mod db_manifest;
 #[cfg(feature = "embedding")]
 pub mod embedding;
 pub mod events;
+#[cfg(feature = "fts-index")]
+pub mod fts;
 pub mod guardian;
 pub mod keystore;
 pub mod log;
@@ -54,6 +56,8 @@ pub mod stores;
 /// [`sql`] engine. Enabled by the `supabase` feature (which implies `sql`).
 #[cfg(feature = "supabase")]
 pub mod supabase;
+#[cfg(feature = "text-analysis")]
+pub mod text;
 pub mod traits;
 
 #[cfg(test)]

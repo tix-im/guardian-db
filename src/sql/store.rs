@@ -13,6 +13,7 @@ use crate::relational::{SecondaryIndex, SqlValue, composite_key, ordered_key};
 use crate::sql::error::{Result, SqlError};
 use serde_json::{Map, Value as Json};
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 pub const F_ID: &str = "_id";
 pub const F_SCHEMA: &str = "__schema";
@@ -32,6 +33,10 @@ pub struct LoadedTable {
     /// monotonically increasing version per row id (for `__version`)
     pub versions: BTreeMap<String, i64>,
     pub indexes: Vec<LoadedIndex>,
+    /// Memoized [`LoadedTable::fingerprint`]; reset by the `apply_*`
+    /// mutators. Code that edits `rows` directly must not have read the
+    /// fingerprint of the same instance before.
+    fingerprint: OnceLock<u64>,
 }
 
 #[derive(Clone)]
@@ -55,18 +60,27 @@ impl LoadedTable {
                 rows.insert(id, values);
             }
         }
+        // ANN (hnsw) and full-text (gin over tsvector / to_tsvector)
+        // indexes are not ordered-btree structures: they live in the
+        // engine-level `AnnRuntime` / `FtsRuntime` (RFC 0005 / 0006), never
+        // as a per-statement `SecondaryIndex`. Materializing them here would
+        // both waste the build and wrongly offer them to equality-lookup
+        // planning. Expression indexes are never btrees over their column.
+        let derived = |m: &Index| -> bool {
+            #[cfg(feature = "fts-index")]
+            let fts = crate::sql::fts_index::is_fts_index(m, &meta);
+            #[cfg(not(feature = "fts-index"))]
+            let fts = false;
+            m.method == "hnsw" || m.expression.is_some() || fts
+        };
+        let index_defs: Vec<Index> = index_defs.into_iter().filter(|m| !derived(m)).collect();
         let mut table = LoadedTable {
             meta,
             rows,
             versions,
+            fingerprint: OnceLock::new(),
             indexes: index_defs
                 .into_iter()
-                // ANN (hnsw) indexes are not ordered-btree structures: they
-                // live in the engine-level `AnnRuntime` (RFC 0005), never as
-                // a per-statement `SecondaryIndex`. Materializing them here
-                // would both waste the build and wrongly offer them to
-                // equality-lookup planning.
-                .filter(|m| m.method != "hnsw")
                 .map(|m| LoadedIndex {
                     data: SecondaryIndex::new(m.unique),
                     meta: m,
@@ -117,6 +131,7 @@ impl LoadedTable {
 
     /// Insert a new row into the in-memory view and maintain indexes.
     pub fn apply_insert(&mut self, row_id: String, values: RowValues) {
+        self.invalidate_fingerprint();
         for idx in &mut self.indexes {
             let key = ordered_key(&index_values(&idx.meta, &values));
             idx.data.insert(key, row_id.clone());
@@ -128,6 +143,7 @@ impl LoadedTable {
 
     /// Replace an existing row and maintain indexes.
     pub fn apply_update(&mut self, row_id: &str, values: RowValues) {
+        self.invalidate_fingerprint();
         if let Some(old) = self.rows.get(row_id) {
             for idx in &mut self.indexes {
                 let key = ordered_key(&index_values(&idx.meta, old));
@@ -145,6 +161,7 @@ impl LoadedTable {
 
     /// Remove a row and maintain indexes.
     pub fn apply_delete(&mut self, row_id: &str) {
+        self.invalidate_fingerprint();
         if let Some(old) = self.rows.remove(row_id) {
             for idx in &mut self.indexes {
                 let key = ordered_key(&index_values(&idx.meta, &old));
@@ -171,6 +188,66 @@ impl LoadedTable {
     pub fn version_of(&self, row_id: &str) -> i64 {
         self.versions.get(row_id).copied().unwrap_or(1)
     }
+
+    /// Commutative fingerprint of the view's `(row id, row content hash)`
+    /// pairs, memoized per instance. Derived indexes (ANN, full-text) use
+    /// it to detect the no-change case in one pass.
+    ///
+    /// Content, not `__version`: versions repeat — a re-inserted primary key
+    /// restarts at 1, as do PK relocations, and concurrent peer writes can
+    /// produce equal versions — so a version-based fingerprint can miss a
+    /// change and leave a derived index stale.
+    #[cfg_attr(
+        not(any(feature = "vector-index", feature = "fts-index")),
+        allow(dead_code)
+    )]
+    pub fn fingerprint(&self) -> u64 {
+        *self.fingerprint.get_or_init(|| {
+            let mut acc = 0u64;
+            let mut n = 0u64;
+            for (rid, values) in &self.rows {
+                let mut h = blake3::Hasher::new();
+                h.update(rid.as_bytes());
+                h.update(&[0x1f]);
+                h.update(&row_content_hash(values).to_le_bytes());
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&h.finalize().as_bytes()[..8]);
+                acc = acc.wrapping_add(u64::from_le_bytes(b));
+                n = n.wrapping_add(1);
+            }
+            // `+1` keeps every real fingerprint distinct from the `0` that
+            // derived indexes use for "never reconciled".
+            acc.wrapping_add(n.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                .wrapping_add(1)
+        })
+    }
+
+    /// Reset the memoized fingerprint. Every mutator of `rows` must call
+    /// it (the `apply_*` methods do); code that edits `rows` directly calls
+    /// it explicitly.
+    pub(crate) fn invalidate_fingerprint(&mut self) {
+        self.fingerprint.take();
+    }
+}
+
+/// BLAKE3 of a row's column values (name + stored JSON encoding, in column
+/// order), truncated to a u64.
+#[cfg_attr(
+    not(any(feature = "vector-index", feature = "fts-index")),
+    allow(dead_code)
+)]
+pub fn row_content_hash(values: &RowValues) -> u64 {
+    let mut h = blake3::Hasher::new();
+    for (name, value) in values {
+        h.update(&(name.len() as u64).to_le_bytes());
+        h.update(name.as_bytes());
+        let encoded = serde_json::to_vec(&value.encode_json()).unwrap_or_default();
+        h.update(&(encoded.len() as u64).to_le_bytes());
+        h.update(&encoded);
+    }
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&h.finalize().as_bytes()[..8]);
+    u64::from_le_bytes(b)
 }
 
 /// Extract the ordered key column values for an index from a row.

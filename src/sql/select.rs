@@ -48,6 +48,8 @@ impl Exec {
                 ));
             }
         };
+        #[cfg(feature = "fts-index")]
+        let _fts_scores = self.fts_bind_scores(select, query.order_by.as_ref())?;
         if select.from.len() != 1 || !select.from[0].joins.is_empty() {
             return Err(SqlError::FeatureNotSupported(
                 "FOR UPDATE/SHARE on joins is not supported".into(),
@@ -123,6 +125,8 @@ impl Exec {
                 }
             }
         }
+        #[cfg(feature = "fts-index")]
+        drop(_fts_scores);
         if matches!(policy, WaitPolicy::SkipLocked) {
             self.for_update_filter = Some((q, allow));
         }
@@ -297,7 +301,10 @@ impl Exec {
 
     // ---- core single-block SELECT --------------------------------------
 
-    #[cfg_attr(not(feature = "vector-index"), allow(unused_variables))]
+    #[cfg_attr(
+        not(any(feature = "vector-index", feature = "fts-index")),
+        allow(unused_variables)
+    )]
     fn exec_select(
         &self,
         select: &Select,
@@ -330,10 +337,22 @@ impl Exec {
         // filtering and projection below stay exact and unchanged). Next: an
         // index scan when a single base table is filtered by an equality on
         // an indexed column. Otherwise a full scan.
+        // `guardian_fts_score` is a special form: bind every call of this
+        // block to one statistics snapshot before anything evaluates it
+        // (RFC 0006); the scope restores the enclosing block's bindings.
+        #[cfg(feature = "fts-index")]
+        let _fts_scores = self.fts_bind_scores(select, order_by)?;
         #[cfg(feature = "vector-index")]
         let ann_from = self.try_ann_scan(select, outer, order_by, limit_hint)?;
         #[cfg(not(feature = "vector-index"))]
         let ann_from: Option<RowSet> = None;
+        // Next: the full-text index (RFC 0006) for `@@` /
+        // `guardian_fts_match` conjuncts and BM25 top-k.
+        #[cfg(feature = "fts-index")]
+        let ann_from = match ann_from {
+            Some(rs) => Some(rs),
+            None => self.try_fts_scan(select, outer, order_by, limit_hint)?,
+        };
         let from = match ann_from {
             Some(rs) => rs,
             None => match self.try_index_scan(select, outer)? {
@@ -1106,7 +1125,7 @@ impl Exec {
         }
     }
 
-    fn apply_where(
+    pub(crate) fn apply_where(
         &self,
         input: RowSet,
         selection: Option<&Expr>,
@@ -2599,7 +2618,7 @@ enum JoinPredicate {
 
 /// Find an `column = <non-column-value>` predicate on a single-column-indexed
 /// column, descending only through `AND` (never `OR`) and parentheses.
-fn find_indexed_equality<'a>(
+pub(crate) fn find_indexed_equality<'a>(
     expr: &'a Expr,
     loaded: &crate::sql::store::LoadedTable,
 ) -> Option<(String, &'a Expr)> {

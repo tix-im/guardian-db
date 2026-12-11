@@ -227,10 +227,27 @@ pub struct Exec {
     /// vector scans and in unit-test contexts.
     #[cfg(feature = "vector-index")]
     pub ann: Option<std::sync::Arc<crate::sql::ann::AnnRuntime>>,
-    /// Plan decisions recorded during execution (e.g. the ANN scan the
-    /// planner chose), surfaced by `EXPLAIN`.
-    #[cfg(feature = "vector-index")]
+    /// Plan decisions recorded during execution (e.g. the ANN or full-text
+    /// scan the planner chose), surfaced by `EXPLAIN`.
+    #[cfg(any(feature = "vector-index", feature = "fts-index"))]
     pub plan_notes: RefCell<Vec<String>>,
+    /// Shared full-text index runtime (RFC 0006), set by the engine like
+    /// [`Exec::ann`]; `None` disables the full-text planner hook.
+    #[cfg(feature = "fts-index")]
+    pub fts: Option<std::sync::Arc<crate::sql::fts_index::FtsRuntime>>,
+    /// The transaction's staged (private) rows per collection, excluded from
+    /// the shared full-text index and always re-checked exactly.
+    #[cfg(feature = "fts-index")]
+    pub fts_txn: std::sync::Arc<crate::sql::fts_index::FtsTxnState>,
+    /// `guardian_fts_score` calls of the executing query blocks, bound to
+    /// their statistics snapshot (keyed by the call's SQL text).
+    #[cfg(feature = "fts-index")]
+    pub(crate) fts_scores:
+        RefCell<HashMap<String, std::sync::Arc<crate::sql::fts_index::ScoreBinding>>>,
+    /// Reconciled full-text snapshots of this statement, keyed by
+    /// `(oid, spec hash, view fingerprint, private-row count)`.
+    #[cfg(feature = "fts-index")]
+    pub(crate) fts_synced: RefCell<HashMap<(u32, u64, u64, u64), crate::sql::fts_index::Synced>>,
 }
 
 impl Exec {
@@ -268,8 +285,16 @@ impl Exec {
             deferred_triggers: Vec::new(),
             #[cfg(feature = "vector-index")]
             ann: None,
-            #[cfg(feature = "vector-index")]
+            #[cfg(any(feature = "vector-index", feature = "fts-index"))]
             plan_notes: RefCell::new(Vec::new()),
+            #[cfg(feature = "fts-index")]
+            fts: None,
+            #[cfg(feature = "fts-index")]
+            fts_txn: std::sync::Arc::new(Default::default()),
+            #[cfg(feature = "fts-index")]
+            fts_scores: RefCell::new(HashMap::new()),
+            #[cfg(feature = "fts-index")]
+            fts_synced: RefCell::new(HashMap::new()),
         }
     }
 

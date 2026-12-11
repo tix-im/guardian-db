@@ -32,6 +32,7 @@ at storage, it runs your business logic on the network too.
 - **[PostgreSQL-compatible SQL](#postgresql-compatibility-typeorm-psql-node-postgres):** the real Postgres wire protocol: psql, TypeORM, node-postgres and DBeaver connect unchanged.
 - **Supabase-compatible gateway:** a Kong-shaped HTTP layer over the SQL engine, REST, Auth (JWT), GraphQL, Storage and Realtime, served by the `guardian-supabase` binary.
 - **[Vector search & RAG](#vector-search--rag-pgvector-compatible):** pgvector-compatible HNSW index, auto-embedding, and retrieve-augment-generate right beside your data.
+- **[Full-text search](#full-text-search-tsvector--gin--bm25):** Postgres `tsvector`/`@@` with a tantivy-backed `gin` index, BM25 ranking, `GENERATED ALWAYS AS … STORED` columns, and native search over document stores.
 - **[Guardian Compute](#guardian-compute-decentralized-edge-computing):** delegate WebAssembly tasks to the most capable peer: capacity-aware scheduling, Edge AI, and LLM inference.
 - **[Guardian Sentinel](#introducing-guardian-sentinel-tui):** a terminal UI to inspect, manage and monitor a live database.
 - **[Optional ODM](#optional-odm-and-collection-api):** TypeORM/Mongoose-style models, collections and indexes over the document store.
@@ -497,6 +498,63 @@ Notes: `embedding-onnx` and `rag` pull in heavy optional pieces (ONNX Runtime, a
 for the tokenizer; `compute-llm`); the `<+>` (L1) operator is valid DDL and works on the exact
 path but is not yet reachable from the ANN planner (a parser limitation). Design, as-built
 record, and benchmark: [`docs/rfcs/0005-vector-search.md`](docs/rfcs/0005-vector-search.md).
+
+## Full-Text Search (tsvector + gin + BM25)
+
+The `sql` engine speaks PostgreSQL full-text search: `tsvector`/`tsquery`, `to_tsvector`,
+`@@`, `ts_rank`, `ts_headline` and 28 text-search configurations. With the **`fts-index`**
+feature, `CREATE INDEX … USING gin` builds a real inverted index (tantivy) over a `tsvector`
+column or a `to_tsvector('<config>', col)` expression. Like the HNSW index it is per-node
+derived state, never replicated: every node rebuilds it from the replicated rows, and query
+results are identical with and without it (`SET enable_indexscan = off` proves it).
+
+```toml
+[dependencies]
+guardian-db = { version = "0.20.26", features = ["sql", "fts-index"] }  # gin index + BM25 + store search
+# `text-analysis` (the shared tokenizer / stemmers) is pulled in by both `sql` and `fts-index`.
+```
+
+STORED generated columns (plain `sql` feature) keep a `tsvector` in sync with its source;
+GuardianDB-specific `guardian_fts_match` / `guardian_fts_score` add BM25 ranking and a query
+language with phrases, `prefix*`, `fuzzy~N`, `AND`/`OR`/`NOT` and `^boost`:
+
+```sql
+CREATE TABLE docs (id int PRIMARY KEY, body text,
+  tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', body)) STORED);
+CREATE INDEX docs_tsv ON docs USING gin (tsv);
+-- or index the expression directly:
+-- CREATE INDEX ON docs USING gin (to_tsvector('english', body));
+
+SELECT id FROM docs WHERE tsv @@ to_tsquery('english', 'fat & (cat | rat)');
+SELECT id, guardian_fts_score(tsv, '"quick brown" fox~1 jump*') AS s
+  FROM docs WHERE guardian_fts_match(tsv, '"quick brown" fox~1 jump*')
+  ORDER BY s DESC LIMIT 10;                                   -- BM25 top-k from the index
+```
+
+Document stores get the same engine natively (feature `fts-index`, no `sql` needed). Index
+definitions are local, so call `ensure_text_index` on every open (it is idempotent):
+
+```rust
+use guardian_db::traits::{DocumentStore, SearchOptions, TextField, TextIndexSpec};
+
+let store = db.docs("notes", None).await?;
+let fts = store.full_text().expect("fts-index feature");
+fts.ensure_text_index(
+    TextIndexSpec::new("notes", "english")
+        .field(TextField::new("/title").boost(2.0))
+        .field(TextField::new("/body")),
+).await?;
+let hits = fts
+    .search("notes", "title:rust AND async*", SearchOptions::default().limit(20).snippets(true))
+    .await?;
+```
+
+In the `MemoryStorage` benchmark at 100k rows, an indexed `@@` term query runs in tens
+of milliseconds end to end, against seconds for the sequential scan. On the GuardianDB
+backend at 10k rows, the same benchmark measured 89 ms indexed versus 264 ms scanning
+(median; see RFC §8.3). Design, as-built record and benchmark:
+[`docs/rfcs/0006-full-text-index.md`](docs/rfcs/0006-full-text-index.md); SQL coverage:
+[`docs/postgres-compat.md`](docs/postgres-compat.md).
 
 ## Store Types
 

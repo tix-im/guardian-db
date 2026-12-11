@@ -28,7 +28,15 @@ odm = ["dep:guardian-db-derive", "uuid/v4"]
 sentinel = ["dep:image", "dep:ratatui-image", "dep:ratatui"]
 # PostgreSQL-compatible SQL on top of GuardianDB's replicated document storage
 # (the `relational` + `sql` modules).
-sql = ["dep:sqlparser", "dep:rust_decimal", "uuid/v4", "uuid/v1", "uuid/v3", "uuid/v5", "uuid/v6", "uuid/v7", "dep:sha1", "dep:sha2", "dep:md-5", "dep:hmac", "dep:bcrypt", "dep:unicode-normalization", "dep:rust-stemmers"]
+sql = ["dep:sqlparser", "dep:rust_decimal", "uuid/v4", "uuid/v1", "uuid/v3", "uuid/v5", "uuid/v6", "uuid/v7", "dep:sha1", "dep:sha2", "dep:md-5", "dep:hmac", "dep:bcrypt", "text-analysis"]
+# The shared text analyzer (tokenizer, stop lists, Snowball/Porter stemmers)
+# behind SQL full-text search, the full-text index and native-store search.
+text-analysis = ["dep:rust-stemmers", "dep:unicode-normalization"]
+# Tantivy-backed full-text index core (docs/rfcs/0006-full-text-index.md):
+# the guardian query language, exact evaluator, BM25 scoring identical with
+# and without the index, and the persistent per-node index engine. Local
+# derived state, never replicated. Usable without `sql` (native stores).
+fts-index = ["text-analysis", "dep:tantivy", "dep:levenshtein_automata"]
 # PostgreSQL wire-protocol server (the `pgwire` module + `guardian-pgwire` binary).
 pgwire = ["sql", "dep:pgwire"]
 # Supabase-compatible HTTP gateway (Kong-shaped REST + Auth) over the `sql`
@@ -170,11 +178,16 @@ image = { version = "0.25", optional = true, default-features = false, features 
 # ODM: `odm`
 guardian-db-derive = { version = "0.17.0", path = "guardian-db-derive", optional = true }
 
-# SQL engine: `sql`
+# SQL engine: `sql` (+ `text-analysis`)
 sqlparser = { version = "0.62", optional = true }
 rust_decimal = { version = "1.37", features = ["serde"], optional = true }
 unicode-normalization = { version = "0.1", optional = true }
 rust-stemmers = { version = "1", optional = true }
+
+# Full-text index: `fts-index` (default features off: they pull zstd 0.14
+# through columnar and tantivy's own stemmers, which we never use)
+tantivy = { version = "0.27", default-features = false, features = ["mmap", "lz4-compression"], optional = true }
+levenshtein_automata = { version = "0.2.1", optional = true }
 
 # HTTP servers & clients
 pgwire = { version = "0.40.5", optional = true } # `pgwire` (Postgres wire server)
@@ -255,6 +268,11 @@ path = "examples/vector_index_bench.rs"
 required-features = ["vector-index"]
 
 [[example]]
+name = "fts_index_bench"
+path = "examples/fts_index_bench.rs"
+required-features = ["sql", "fts-index"]
+
+[[example]]
 name = "rag_demo"
 path = "examples/rag_demo.rs"
 required-features = ["rag"]
@@ -278,6 +296,11 @@ required-features = ["sql"]
 name = "sql_extensions"
 path = "tests/sql_extensions.rs"
 required-features = ["sql"]
+
+[[test]]
+name = "document_store_fts"
+path = "tests/document_store_fts.rs"
+required-features = ["fts-index"]
 
 [[test]]
 name = "sql_vector_index"
@@ -317,6 +340,16 @@ required-features = ["sql"]
 [[test]]
 name = "sql_fts"
 path = "tests/sql_fts.rs"
+required-features = ["sql"]
+
+[[test]]
+name = "sql_fts_index"
+path = "tests/sql_fts_index.rs"
+required-features = ["sql", "fts-index"]
+
+[[test]]
+name = "sql_generated_columns"
+path = "tests/sql_generated_columns.rs"
 required-features = ["sql"]
 
 [[test]]

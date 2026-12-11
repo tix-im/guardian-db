@@ -3068,6 +3068,20 @@ impl Store for BaseStore {
                     None => Ok(()), // If there is no active index, do nothing.
                 }
             }
+
+            fn entries_with_prefix(
+                &self,
+                prefix: &str,
+            ) -> Option<std::collections::HashMap<String, Vec<u8>>> {
+                // Delegate to the active index so prefix-partitioned indexes
+                // (e.g. GraphIndex's node:/edge: keyspaces) are reachable through
+                // `Store::index()`, not just the concrete store type. Without
+                // this the trait default returns None and `all_nodes`/`all_edges`
+                // read empty.
+                self.log_and_index
+                    .with_index(|index| index.entries_with_prefix(prefix))
+                    .flatten()
+            }
         }
 
         // Return the wrapper with a reference to the log_and_index.

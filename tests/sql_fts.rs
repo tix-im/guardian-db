@@ -355,21 +355,48 @@ async fn tsvector_round_trips_through_table_storage() {
 }
 
 #[tokio::test]
-async fn gin_index_ddl_behavior_unchanged() {
+async fn gin_index_ddl_behavior() {
     let mut s = session().await;
-    ok(&mut s, "CREATE TABLE d (id INT, tsv tsvector)").await;
-    // CREATE INDEX USING gin over a tsvector column is accepted the same way
-    // it is for every column type (indexes are engine-native).
+    ok(&mut s, "CREATE TABLE d (id INT, body text, tsv tsvector)").await;
+    // CREATE INDEX USING gin over a tsvector column is accepted (with the
+    // `fts-index` feature it becomes a full-text index; without it, the
+    // engine-native ordered index as for every column type).
     ok(&mut s, "CREATE INDEX d_tsv_idx ON d USING gin (tsv)").await;
-    // Expression indexes stay unsupported — nothing new silently no-ops.
-    assert_eq!(
-        err_code(
-            &mut s,
-            "CREATE INDEX d_expr_idx ON d USING gin (to_tsvector('english', tsv))"
-        )
-        .await,
-        "0A000"
-    );
+    // Expression indexes: `to_tsvector('<config>', <text column>)` is a
+    // full-text index with `fts-index`; without it nothing silently no-ops.
+    let expr = "CREATE INDEX d_expr_idx ON d USING gin (to_tsvector('english', body))";
+    if cfg!(feature = "fts-index") {
+        ok(&mut s, expr).await;
+        // to_tsvector over a non-text column is a type error, never 42883.
+        assert_eq!(
+            err_code(
+                &mut s,
+                "CREATE INDEX d_bad_idx ON d USING gin (to_tsvector('english', tsv))"
+            )
+            .await,
+            "42804"
+        );
+    } else {
+        assert_eq!(err_code(&mut s, expr).await, "0A000");
+    }
+    // The GuardianDB extras are never "does not exist" (42883).
+    ok(
+        &mut s,
+        "INSERT INTO d VALUES (1, 'fat cats', to_tsvector('english', 'fat cats'))",
+    )
+    .await;
+    let code = err_code(
+        &mut s,
+        "SELECT guardian_fts_score(d.tsv, 'x') FROM d, d AS e",
+    )
+    .await;
+    assert_eq!(code, "0A000");
+    let m = "SELECT guardian_fts_match(tsv, 'cats') FROM d";
+    if cfg!(feature = "fts-index") {
+        assert_eq!(scalar(&mut s, m).await, "t");
+    } else {
+        assert_eq!(err_code(&mut s, m).await, "0A000");
+    }
 }
 
 // ---------------------------------------------------------------------------

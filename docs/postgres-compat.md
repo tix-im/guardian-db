@@ -195,7 +195,8 @@ await ds.initialize();
 ### DDL
 - `CREATE SCHEMA`, `DROP SCHEMA [CASCADE]`
 - `CREATE TABLE` / `CREATE TABLE IF NOT EXISTS`
-- `ALTER TABLE ADD COLUMN`, `DROP COLUMN`, `RENAME COLUMN`
+- `ALTER TABLE ADD COLUMN`, `DROP COLUMN [CASCADE]`, `RENAME COLUMN`
+- `GENERATED ALWAYS AS (expr) STORED` columns, `GENERATED ... AS IDENTITY` (see §7)
 - `ALTER TABLE ALTER COLUMN SET/DROP DEFAULT`, `SET/DROP NOT NULL`, `SET DATA TYPE`
 - `ALTER TABLE ADD/DROP CONSTRAINT`, `RENAME TO`
 - `DROP TABLE` / `DROP TABLE IF EXISTS`, `TRUNCATE`
@@ -265,6 +266,20 @@ exposes them as strings — use `pg.types` parsers if you need `BigInt`).
   insert/update/delete; used for equality index scans (the planner chooses an
   index scan when a single base table is filtered by `col = const` on an indexed
   column, and falls back to a full scan otherwise — results are identical).
+- full-text `gin` indexes (feature `fts-index`, RFC 0006): `CREATE INDEX …
+  USING gin (tsv)` on a `tsvector` column, or on the expression
+  `to_tsvector('<config>', <text column>)`, is a tantivy-backed inverted index
+  that `@@` and `guardian_fts_match` use (see §11). The `tsvector_ops` opclass
+  is accepted; the `fastupdate` / `gin_pending_list_limit` storage parameters
+  are accepted and ignored. UNIQUE, `INCLUDE`, partial and multi-key gin
+  indexes are `0A000`; one-argument `to_tsvector` in an index expression is
+  `42P17` (the configuration must be explicit, as PostgreSQL requires an
+  IMMUTABLE expression). Other expression indexes stay `0A000`. Without the
+  feature, `gin` keeps the ordered-index behaviour of every other method.
+- `hnsw` vector indexes (feature `vector-index`, RFC 0005).
+- `REINDEX { INDEX | TABLE | SCHEMA | DATABASE | SYSTEM } name` is accepted
+  (simple query protocol); full-text and hnsw indexes rebuild from rows on next
+  use, btree indexes are rebuilt per statement anyway.
 
 #### Foreign keys: `MATCH SIMPLE`/`MATCH FULL`, `DEFERRABLE`, `SET CONSTRAINTS`
 
@@ -933,8 +948,8 @@ Each gap has a conformance test in `tests/sql_conformance.rs`
 | `CREATE FUNCTION` (`LANGUAGE SQL` / `plpgsql` subset) | ✓ | see §5 "User-defined functions" for the exact PL/pgSQL subset and its typed `0A000` exclusions |
 | `CREATE PROCEDURE`                   | ✗      | error `0A000` for **every** spelling — detected by keyword prefix before the parser, since sqlparser 0.62 parses only some forms (which would otherwise leak `42601`) |
 | Triggers (`CREATE TRIGGER`)          | ✓      | `BEFORE`/`AFTER` × `INSERT`/`UPDATE [OF cols]`/`DELETE` × `FOR EACH ROW`/`STATEMENT`, `WHEN` on row triggers, `OR REPLACE`, `DROP TRIGGER`, `ALTER TABLE ... ENABLE/DISABLE TRIGGER`, `pg_trigger` — see §5 "Triggers". Typed `0A000` exclusions: `INSTEAD OF`, `TRUNCATE` events, `CONSTRAINT TRIGGER`/`DEFERRABLE`, `REFERENCING` transition tables, trigger arguments (`TG_ARGV`), statement-level `WHEN`, `ENABLE ALWAYS/REPLICA`. Documented divergence: cascaded FK actions do not fire the child table's triggers |
-| Full-text search                     | ✓      | subset (tests in `tests/sql_fts.rs`): the `tsvector`/`tsquery` types (raw-parse `::tsvector`/`::tsquery` casts, PostgreSQL text output, table storage); `to_tsvector`, `to_tsquery` (full `&`/`\|`/`!`/parens syntax), `plainto_tsquery` — each `([config,] text)`; `@@` in all four PostgreSQL argument orders (incl. `text @@ text` via `to_tsvector`/`plainto_tsquery`); `ts_rank` (frequency formula with the `{0.1,0.2,0.4,1.0}` weight array; AND queries use the OR accumulation rather than PostgreSQL's pairwise-distance variant); `length`, `numnode`, `strip`. Configurations: `simple` and `english` (snowball stop words + Porter stemmer with snowball alignments); any other name → `42704`. Out of subset → *named* `0A000` (never `42883`, so never sidecar-routed): `setweight`, `ts_headline`, `ts_rank_cd`, `websearch_to_tsquery`, `phraseto_tsquery`, `tsquery_phrase`, `ts_rewrite`, `ts_stat`, `ts_delete`, `tsvector_to_array`, the `<->` phrase operator, tsvector/tsquery `\|\|` and `&&`, `:*` prefix matching, `A`/`B`/`C` weight labels, `ts_rank` normalization bitmasks ≠ 0, `to_tsvector`/`to_tsquery`/`plainto_tsquery` over `json`/`jsonb`, quoted multi-lexeme `to_tsquery` operands (they imply the phrase operator), and the introspection family (`querytree`, `ts_lexize`, `get_current_ts_config`, `array_to_tsvector`, `ts_filter`, `ts_parse`, `ts_token_type`, `ts_debug`, `tsvector_update_trigger*`). Documented divergences: the tokenizer covers PostgreSQL's compound token classes only partially (see `src/sql/fts.rs` module docs); words containing non-ASCII letters take the `simple` (unstemmed) path under `english`; `SET default_text_search_config` accepts any value and the `42704` surfaces at first use; a *typed* `text` value opposite a `tsvector`/`tsquery` in `@@` is raw-parsed like an unknown literal (PostgreSQL would reject the operator) |
-| Generated/computed columns           | ✗      | ignored test                           |
+| Full-text search                     | ✓      | subset (tests in `tests/sql_fts.rs`, index in `tests/sql_fts_index.rs`): the `tsvector`/`tsquery` types (raw-parse `::tsvector`/`::tsquery` casts, PostgreSQL text output, table storage); `to_tsvector`, `to_tsquery` (full `&`/`\|`/`!`/parens syntax), `plainto_tsquery` — each `([config,] text)`; `@@` in all four PostgreSQL argument orders (incl. `text @@ text` via `to_tsvector`/`plainto_tsquery`); `ts_rank` (frequency formula with the `{0.1,0.2,0.4,1.0}` weight array; AND queries use the OR accumulation rather than PostgreSQL's pairwise-distance variant); `ts_headline` (`StartSel`/`StopSel`/`MaxWords`/`HighlightAll`/`FragmentDelimiter` honored; `MinWords`/`ShortWord`/`MaxFragments` validated but not applied); `length`, `numnode`, `strip`; `CREATE/DROP TEXT SEARCH DICTIONARY` (synonym and thesaurus templates, applied by `to_tsvector`). Configurations (28, PostgreSQL's names): `simple`; `english` (snowball stop words + Porter stemmer with snowball alignments); 17 Snowball-stemmed languages (`arabic`, `danish`, `dutch`, `finnish`, `french`, `german`, `greek`, `hungarian`, `italian`, `norwegian`, `portuguese`, `romanian`, `russian`, `spanish`, `swedish`, `tamil`, `turkish`); and `armenian`, `basque`, `catalan`, `hindi`, `indonesian`, `irish`, `lithuanian`, `nepali`, `yiddish` with lowercase-only normalization (a GuardianDB limitation: rust-stemmers lacks these algorithms, while PostgreSQL ships Snowball dictionaries; inflected words may therefore differ from PostgreSQL); any other name → `42704`. **Full-text index** (feature `fts-index`, RFC 0006): `gin` over a `tsvector` column or `to_tsvector('<config>', <col>)` is a tantivy inverted index used by `@@` and `guardian_fts_match` (results identical to a sequential scan — see §11). GuardianDB extras: `guardian_fts_match(tsvector, text[, regconfig]) → bool` evaluates the guardian query language (terms, `"phrases"`, `prefix*`, `fuzzy~N` with N ≤ 2, `AND`/`OR`/`NOT`, `+`/`-`, parentheses, `^boost`; the configuration defaults to the index expression's, else `default_text_search_config`) and works without an index; `guardian_fts_score(tsvector, text[, regconfig]) → float8` is BM25 (tantivy's formula, identical with and without the index) and requires a single-table query whose table has a full-text index on the first argument (else named `0A000`); `ORDER BY guardian_fts_score(...) DESC LIMIT k` runs as an index top-k when the WHERE clause matches the same target or the key says `NULLS LAST`. Query errors: syntax `42601`, phrase slop `"…"~N` `0A000`, fuzzy distance > 2 `22023`. Without the feature, both functions are a named `0A000`. Out of subset → *named* `0A000` (never `42883`, so never sidecar-routed): `setweight`, `ts_rank_cd`, `websearch_to_tsquery`, `phraseto_tsquery`, `tsquery_phrase`, `ts_rewrite`, `ts_stat`, `ts_delete`, `tsvector_to_array`, the `<->` phrase operator, tsvector/tsquery `\|\|` and `&&`, `:*` prefix matching, `A`/`B`/`C` weight labels, `ts_rank` normalization bitmasks ≠ 0, `to_tsvector`/`to_tsquery`/`plainto_tsquery` over `json`/`jsonb`, quoted multi-lexeme `to_tsquery` operands (they imply the phrase operator), and the introspection family (`querytree`, `ts_lexize`, `get_current_ts_config`, `array_to_tsvector`, `ts_filter`, `ts_parse`, `ts_token_type`, `ts_debug`, `tsvector_update_trigger*`). Documented divergences: the tokenizer covers PostgreSQL's compound token classes only partially (see `src/text/analyzer.rs` module docs); words containing non-ASCII letters take the `simple` (unstemmed) path under `english`; `SET default_text_search_config` accepts any value and the `42704` surfaces at first use; a *typed* `text` value opposite a `tsvector`/`tsquery` in `@@` is raw-parsed like an unknown literal (PostgreSQL would reject the operator) |
+| Generated/computed columns           | ✓      | `GENERATED ALWAYS AS (expr) STORED` (tests in `tests/sql_generated_columns.rs`). Computed on every row-writing path — `INSERT` (VALUES / SELECT / `DEFAULT VALUES`), `ON CONFLICT DO UPDATE`, `UPDATE`, foreign-key `CASCADE`/`SET NULL`/`SET DEFAULT` child rewrites, and the embedding write-back (`Database::patch_row`) — after defaults and BEFORE ROW triggers, before NOT NULL/CHECK/UNIQUE/FK checks (PostgreSQL's order: a BEFORE trigger sees NULL on INSERT and cannot override the value). Only the `DEFAULT` keyword may target one: an explicit value in `INSERT` or `SET` → `428C9`. Validation (`42P17` unless noted): same-row column references only (unknown column → `42703`), no reference to another generated column, only immutable functions (volatile/stable builtins such as `random()`, `now()`, `nextval()`, `gen_random_uuid()`, one-argument `to_tsvector(text)`, and UDFs not declared `IMMUTABLE` are rejected), no subqueries (`0A000`), aggregates (`42803`) or window functions (`42P20`); combining with `DEFAULT`/`serial`/identity → `42601`; an FK containing a generated column cannot use `ON UPDATE CASCADE\|SET NULL\|SET DEFAULT` or `ON DELETE SET NULL\|SET DEFAULT` (`42601`). `ALTER TABLE ADD COLUMN ... GENERATED` backfills existing rows (transactional, constraints re-checked); `DROP COLUMN` of a referenced column → `2BP01` unless `CASCADE` (which drops the generated column too); `RENAME COLUMN` rewrites the expression; `ALTER COLUMN TYPE` of a generated or referenced column re-validates and recomputes stored values (`USING` there → `0A000`); `SET/DROP DEFAULT` on a generated column → `42601`. Introspection: `information_schema.columns.is_generated = 'ALWAYS'` + `generation_expression`, `pg_attribute.attgenerated = 's'`, `pg_attrdef`, pg-meta `is_generated`. Not supported: `VIRTUAL` generated columns and a missing `STORED` (sqlparser's PostgreSQL dialect rejects both at parse time, `42601`; `0A000` if reached), `ALTER COLUMN ... SET/DROP EXPRESSION`. `GENERATED { ALWAYS \| BY DEFAULT } AS IDENTITY` maps onto an owned sequence like `serial` (smallint/integer/bigint only, else `22023`; sequence options → `0A000`); divergence: `ALWAYS` identity accepts explicit values like `BY DEFAULT` (no `OVERRIDING SYSTEM VALUE` enforcement) |
 | `SAVEPOINT` partial rollback         | partial| `SAVEPOINT`/`RELEASE` no-op; `ROLLBACK TO` collapses to full rollback |
 | `DEFERRABLE`/`MATCH FULL` foreign keys, `SET CONSTRAINTS` | ✓ | implemented — see "Foreign keys" in §5 for `MATCH SIMPLE`/`MATCH FULL`, `[NOT] DEFERRABLE [INITIALLY {DEFERRED\|IMMEDIATE}]`, deferred-to-`COMMIT` checking, and `SET CONSTRAINTS`. Remaining gaps, still `0A000`: `MATCH PARTIAL` (parity with upstream PostgreSQL, which has never implemented it either) and `DEFERRABLE` on `UNIQUE`/`PRIMARY KEY` (a different, unique-index-backed mechanism this engine does not run) |
 | `SERIALIZABLE` isolation             | ✗      | ignored test (read-committed only)     |
@@ -1060,7 +1075,41 @@ NOWAIT, SKIP LOCKED, advisory, LOCK TABLE, pg_locks, release-on-rollback).
 - The planner performs an **index scan** for `col = const` on a single
   single-column-indexed base table, otherwise a sequential scan. A conformance
   test asserts indexed lookups return the same rows as a full scan.
-- `REINDEX` is implicit: indexes are rebuilt from storage on load.
+- `REINDEX` is implicit for btree indexes: they are rebuilt from storage on
+  load. `REINDEX INDEX | TABLE | SCHEMA | DATABASE` makes derived indexes
+  (full-text, hnsw) rebuild from rows on next use.
+- **Full-text indexes** (feature `fts-index`, RFC 0006) are local, derived
+  tantivy indexes, never replicated: every node builds its own from the rows
+  it has. Each use reconciles the index against the statement's table view by
+  content hash, so local writes, peer replication, TRUNCATE and catalog
+  changes are picked up without event wiring. The planner hook runs after the
+  ANN hook and before the btree hook for a single base table: it takes the
+  `target @@ q` and `guardian_fts_match(target, q[, cfg])` conjuncts (either
+  operand order; `target` the indexed column or exactly the index expression;
+  `q` row-constant — no column references, so correlated subqueries never use
+  the index), intersects them with each other and with a btree equality,
+  filters row-level security, and returns a candidate **superset**; the full
+  WHERE clause is re-applied, so results equal a sequential scan.
+  `ORDER BY ts_rank(...)` sorts those candidates exactly.
+  `ORDER BY guardian_fts_score(target, q) DESC LIMIT k` fetches tantivy's BM25
+  top-k and doubles the fetch until `k` rows survive the WHERE clause with a
+  score strictly above everything not fetched; otherwise it falls back.
+  Rows the current transaction (or statement) wrote are evaluated exactly
+  and never enter the shared index; a transaction that truncated the table
+  makes the hook decline. `SET enable_indexscan = off` or
+  `SET guardian.enable_fts_index = off` disables the hook. `UPDATE`/`DELETE`
+  with `@@` and joins do not use the index (full scan, still correct).
+  `EXPLAIN SELECT …` reports `Fts Index Scan using …`, `Fts Top-K Scan using
+  …` or `Seq Scan on … (fts abandoned: …)`.
+- Persistence: `Database::set_index_dir(dir)` keeps full-text indexes under
+  `dir/<database>/fts/` (and ANN snapshots under `dir/<database>/`);
+  `open_sql_with` sets `<guardian directory>/sql-index` for on-disk nodes.
+  Without a directory the indexes live in RAM and rebuild per process. A
+  changed definition (column ordinal/type, expression, configuration,
+  dictionaries), analyzer or format wipes and rebuilds; renames keep the
+  index. Directories of indexes a peer dropped are swept when the catalog
+  loads. `VACUUM`/`CHECKPOINT` commit pending index changes;
+  `Database::close()` flushes everything.
 
 ## 12. Error codes
 
@@ -1089,8 +1138,12 @@ Errors carry standard PostgreSQL SQLSTATE codes, surfaced to clients in the
 | `42501`  | insufficient privilege (row-level security) |
 | `42710`  | duplicate object (policy, extension) |
 | `42704`  | undefined object (policy, extension) |
-| `2BP01`  | dependent objects still exist (DROP of an FK-referenced table) |
-| `0A000`  | feature not supported           |
+| `2BP01`  | dependent objects still exist (DROP of an FK-referenced table; DROP COLUMN of a column a generated column reads) |
+| `42P17`  | invalid object definition (e.g. a non-immutable or cross-table generation expression; one-argument `to_tsvector` in an index expression) |
+| `428C9`  | generated always (explicit non-`DEFAULT` value for a generated column) |
+| `42803`  | grouping error (aggregate in a generation expression) |
+| `22023`  | invalid parameter value (`WITH` storage parameter, full-text fuzzy distance > 2) |
+| `0A000`  | feature not supported (incl. UNIQUE/INCLUDE/partial/multi-key gin, full-text phrase slop, `guardian_fts_score` without a covering full-text index) |
 
 ## 13. Examples
 

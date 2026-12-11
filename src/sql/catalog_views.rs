@@ -150,6 +150,7 @@ fn columns(catalog: &Catalog) -> RowSet {
         ("is_generated", SqlType::Text),
         ("collation_name", SqlType::Text),
         ("is_updatable", SqlType::Text),
+        ("generation_expression", SqlType::Text),
     ];
     let mut rows = Vec::new();
     for table in catalog.tables() {
@@ -161,7 +162,12 @@ fn columns(catalog: &Catalog) -> RowSet {
                 t(&table.name),
                 t(&col.name),
                 i4(col.ordinal as i32 + 1),
-                col.default.clone().map(SqlValue::Text).unwrap_or(null()),
+                // PostgreSQL reports a generated column's expression under
+                // generation_expression, never as column_default.
+                match (&col.generated, &col.default) {
+                    (None, Some(d)) => t(d),
+                    _ => null(),
+                },
                 t(if col.nullable { "YES" } else { "NO" }),
                 t(&col.ty.information_schema_name()),
                 maxlen,
@@ -175,9 +181,14 @@ fn columns(catalog: &Catalog) -> RowSet {
                 } else {
                     "NO"
                 }),
-                t("NEVER"),
+                t(if col.generated.is_some() {
+                    "ALWAYS"
+                } else {
+                    "NEVER"
+                }),
                 null(),
                 t("YES"),
+                col.generated.clone().map(SqlValue::Text).unwrap_or(null()),
             ]);
         }
     }
@@ -471,7 +482,7 @@ fn pg_class(catalog: &Catalog) -> RowSet {
             i4(schema_oid(catalog, &idx.schema)),
             i4(0),
             i4(10),
-            i4(403),
+            i4(am_oid(&idx.method)),
             t("i"),
             i2(idx.columns.len() as i16),
             b(false),
@@ -550,7 +561,7 @@ fn pg_attribute(catalog: &Catalog) -> RowSet {
                 }),
                 i4(-1),
                 b(!col.nullable),
-                b(col.default.is_some()),
+                b(col.default.is_some() || col.generated.is_some()),
                 b(false),
                 b(true),
                 t(if col.identity_sequence.is_some() {
@@ -558,7 +569,7 @@ fn pg_attribute(catalog: &Catalog) -> RowSet {
                 } else {
                     ""
                 }),
-                t(""),
+                t(if col.generated.is_some() { "s" } else { "" }),
                 i4(0),
             ]);
         }
@@ -886,12 +897,32 @@ fn pg_indexes(catalog: &Catalog) -> RowSet {
         .indexes()
         .map(|idx| {
             let unique = if idx.unique { "UNIQUE " } else { "" };
+            // Key list as PostgreSQL deparses it: the expression of an
+            // expression index, else the columns; non-default opclasses
+            // (e.g. `vector_cosine_ops`) follow their key.
+            let keys: Vec<String> = match &idx.expression {
+                Some(expr) => vec![expr.clone()],
+                None => idx
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| match idx.opclasses.get(i) {
+                        Some(op) if !op.is_empty() && op != "tsvector_ops" => format!("{c} {op}"),
+                        _ => c.clone(),
+                    })
+                    .collect(),
+            };
+            let method = if idx.method.is_empty() {
+                "btree"
+            } else {
+                idx.method.as_str()
+            };
             let def = format!(
-                "CREATE {unique}INDEX {} ON {}.{} USING btree ({})",
+                "CREATE {unique}INDEX {} ON {}.{} USING {method} ({})",
                 idx.name,
                 idx.schema,
                 idx.table,
-                idx.columns.join(", ")
+                keys.join(", ")
             );
             vec![t(&idx.schema), t(&idx.table), t(&idx.name), null(), t(&def)]
         })
@@ -911,7 +942,8 @@ fn pg_attrdef(catalog: &Catalog) -> RowSet {
     let mut oid = 40000;
     for table in catalog.tables() {
         for col in &table.columns {
-            if let Some(def) = &col.default {
+            // A generated column's expression lives in pg_attrdef too.
+            if let Some(def) = col.generated.as_ref().or(col.default.as_ref()) {
                 rows.push(vec![
                     i4(oid),
                     i4(table.oid as i32),
@@ -1270,8 +1302,25 @@ fn pg_am() -> RowSet {
         vec![
             vec![i4(403), t("btree"), i4(0), t("i")],
             vec![i4(405), t("hash"), i4(0), t("i")],
+            vec![i4(2742), t("gin"), i4(0), t("i")],
+            vec![i4(AM_HNSW_OID), t("hnsw"), i4(0), t("i")],
         ],
     )
+}
+
+/// pg_am oid of the `hnsw` access method. pgvector's is assigned at
+/// extension creation; this fixed value sits below PostgreSQL's first
+/// normal object id (16384) and collides with no built-in.
+const AM_HNSW_OID: i32 = 16000;
+
+/// pg_am oid of an index access method name (`pg_class.relam`).
+fn am_oid(method: &str) -> i32 {
+    match method {
+        "hash" => 405,
+        "gin" => 2742,
+        "hnsw" => AM_HNSW_OID,
+        _ => 403,
+    }
 }
 
 // ---------------------------------------------------------------------------

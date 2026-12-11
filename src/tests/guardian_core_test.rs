@@ -224,7 +224,9 @@ mod guardian_core_tests {
         assert!(types.contains(&"eventlog".to_string()));
         assert!(types.contains(&"keyvalue".to_string()));
         assert!(types.contains(&"document".to_string()));
-        assert_eq!(types.len(), 3, "Expected 3 default store types");
+        assert!(types.contains(&"vector".to_string()));
+        assert!(types.contains(&"graph".to_string()));
+        assert_eq!(types.len(), 5, "Expected 5 default store types");
     }
 
     #[tokio::test]

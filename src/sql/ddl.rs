@@ -9,10 +9,10 @@ use crate::sql::error::{Result, SqlError};
 use crate::sql::exec::Exec;
 use crate::sql::names::{ident_name, object_name_parts, split_schema_table};
 use crate::sql::result::ExecResult;
-use crate::sql::store::{Mutation, encode_row};
+use crate::sql::store::{Mutation, derive_row_id, encode_row};
 use sqlparser::ast::{
     AlterColumnOperation, AlterTableOperation, ColumnDef, ColumnOption, CreateExtension,
-    CreateIndex, CreateTable, DropExtension, Statement, TableConstraint,
+    CreateIndex, CreateTable, DropExtension, GeneratedExpressionMode, Statement, TableConstraint,
 };
 use std::collections::HashMap;
 
@@ -80,7 +80,7 @@ impl Exec {
             })
         };
 
-        let table = Table {
+        let mut table = Table {
             oid,
             schema: schema.clone(),
             name: name.clone(),
@@ -96,6 +96,9 @@ impl Exec {
             triggers: Vec::new(),
             column_map: HashMap::new(),
         };
+        table.rebuild_column_map();
+        crate::sql::generated::validate_table(&self.catalog, &mut table)?;
+        check_generated_fk_actions(&table)?;
         self.catalog.insert_table(table)?;
 
         // Create sequences for serial columns.
@@ -117,6 +120,7 @@ impl Exec {
                 method: "btree".into(),
                 opclasses: Vec::new(),
                 with_options: Vec::new(),
+                expression: None,
             })?;
         }
         // Create unique indexes.
@@ -138,6 +142,7 @@ impl Exec {
                 method: "btree".into(),
                 opclasses: Vec::new(),
                 with_options: Vec::new(),
+                expression: None,
             })?;
         }
 
@@ -169,6 +174,8 @@ impl Exec {
         let mut nullable = true;
         let mut default: Option<String> = None;
         let mut identity_sequence: Option<String> = None;
+        let mut generated: Option<String> = None;
+        let mut is_identity = false;
 
         if is_serial {
             let seq = format!("{table}_{name}_seq");
@@ -229,8 +236,91 @@ impl Exec {
                         expr: c.expr.to_string(),
                     });
                 }
+                ColumnOption::Generated {
+                    generation_expr: Some(expr),
+                    generation_expr_mode,
+                    ..
+                } => {
+                    match generation_expr_mode {
+                        Some(GeneratedExpressionMode::Stored) => {}
+                        Some(GeneratedExpressionMode::Virtual) | None => {
+                            return Err(SqlError::FeatureNotSupported(format!(
+                                "virtual generated columns are not supported (column \"{name}\"); \
+                                 use GENERATED ALWAYS AS (...) STORED"
+                            )));
+                        }
+                    }
+                    if generated.is_some() {
+                        return Err(SqlError::Syntax(format!(
+                            "multiple generation clauses specified for column \"{name}\" of table \"{table}\""
+                        )));
+                    }
+                    // Validated against the final column list by the caller
+                    // (`crate::sql::generated::validate_table`).
+                    generated = Some(expr.to_string());
+                }
+                ColumnOption::Generated {
+                    generation_expr: None,
+                    sequence_options,
+                    ..
+                } => {
+                    // `GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY`: routed to
+                    // the serial machinery (an owned sequence + nextval
+                    // default). ALWAYS is enforced like BY DEFAULT here (an
+                    // explicit value is accepted); sequence options have no
+                    // implementation and fail loudly instead of being dropped.
+                    if sequence_options.as_ref().is_some_and(|o| !o.is_empty()) {
+                        return Err(SqlError::FeatureNotSupported(format!(
+                            "identity sequence options are not supported (column \"{name}\")"
+                        )));
+                    }
+                    if is_identity {
+                        return Err(SqlError::Syntax(format!(
+                            "multiple identity specifications for column \"{name}\" of table \"{table}\""
+                        )));
+                    }
+                    if is_serial {
+                        return Err(SqlError::Syntax(format!(
+                            "both default and identity specified for column \"{name}\" of table \"{table}\""
+                        )));
+                    }
+                    if !matches!(ty, SqlType::SmallInt | SqlType::Integer | SqlType::BigInt) {
+                        return Err(SqlError::InvalidParameter(format!(
+                            "identity column type must be smallint, integer, or bigint \
+                             (column \"{name}\" is {})",
+                            ty.name()
+                        )));
+                    }
+                    is_identity = true;
+                    let seq = format!("{table}_{name}_seq");
+                    identity_sequence = Some(seq.clone());
+                    nullable = false;
+                    sequences.push((seq, name.clone()));
+                }
                 _ => {}
             }
+        }
+        if is_identity && default.is_some() {
+            return Err(SqlError::Syntax(format!(
+                "both default and identity specified for column \"{name}\" of table \"{table}\""
+            )));
+        }
+        if generated.is_some() {
+            if is_identity {
+                return Err(SqlError::Syntax(format!(
+                    "both identity and generation expression specified for column \"{name}\" of table \"{table}\""
+                )));
+            }
+            if default.is_some() {
+                return Err(SqlError::Syntax(format!(
+                    "both default and generation expression specified for column \"{name}\" of table \"{table}\""
+                )));
+            }
+        }
+        if is_identity {
+            default = identity_sequence
+                .as_ref()
+                .map(|seq| format!("nextval('{seq}')"));
         }
         Ok(Column {
             name,
@@ -239,6 +329,7 @@ impl Exec {
             default,
             identity_sequence,
             ordinal,
+            generated,
         })
     }
 
@@ -373,16 +464,36 @@ impl Exec {
             .catalog
             .resolve_table_name(schema.as_deref(), &table)
             .ok_or_else(|| SqlError::UndefinedTable(table.clone()))?;
-        let columns: Result<Vec<String>> = ci.columns.iter().map(index_column_name).collect();
-        let columns = columns?;
         // `USING <method>`: lower-cased method name; absent means btree.
         let method = ci
             .using
             .as_ref()
             .map(|u| u.to_string().to_ascii_lowercase())
             .unwrap_or_else(|| "btree".into());
+        // Full-text gin index (RFC 0006): a tsvector column or
+        // `to_tsvector('<config>', <text column>)`. Built lazily by the
+        // engine-level runtime; gin over any other type keeps the ordered
+        // btree semantics below.
+        #[cfg(feature = "fts-index")]
+        let fts_def = if method == "gin" {
+            let table = self.catalog.require_table(&q)?.clone();
+            crate::sql::fts_index::validate_gin(ci, &table)?
+        } else {
+            None
+        };
+        #[cfg(not(feature = "fts-index"))]
+        let fts_def: Option<FtsGinDefStub> = None;
+        let (columns, expression) = match &fts_def {
+            Some(def) => (vec![def.column.clone()], def.expression.clone()),
+            None => {
+                let columns: Result<Vec<String>> =
+                    ci.columns.iter().map(index_column_name).collect();
+                (columns?, None)
+            }
+        };
         let name = match &ci.name {
             Some(n) => split_schema_table(n).1,
+            None if expression.is_some() => format!("{}_to_tsvector_idx", q.name),
             None => format!("{}_{}_idx", q.name, columns.join("_")),
         };
         let exists = self
@@ -398,7 +509,9 @@ impl Exec {
         // ANN access method (RFC 0005): validated here, built lazily by the
         // engine-level runtime on first use. Every other method keeps the
         // engine's ordered-btree semantics unchanged.
-        let (opclasses, with_options) = if method == "hnsw" {
+        let (opclasses, with_options) = if fts_def.is_some() {
+            (vec!["tsvector_ops".to_string()], Vec::new())
+        } else if method == "hnsw" {
             #[cfg(feature = "vector-index")]
             {
                 self.validate_hnsw_index(ci, &q, &columns)?
@@ -440,6 +553,7 @@ impl Exec {
             method,
             opclasses,
             with_options,
+            expression,
         })?;
         // Unique index: validate existing rows do not already violate it.
         if ci.unique
@@ -841,6 +955,7 @@ impl Exec {
                 if let Some(loaded) = self.tables.get_mut(q) {
                     let loaded = std::sync::Arc::make_mut(loaded);
                     loaded.rows.clear();
+                    loaded.invalidate_fingerprint();
                     loaded.rebuild_indexes();
                 }
 
@@ -899,8 +1014,12 @@ impl Exec {
                     &mut fks,
                     &mut checks,
                 )?;
-                let table = self.catalog.get_table_mut(q).unwrap();
-                if table.column(&column.name).is_some() {
+                if self
+                    .catalog
+                    .require_table(q)?
+                    .column(&column.name)
+                    .is_some()
+                {
                     if *if_not_exists {
                         return Ok(());
                     }
@@ -909,30 +1028,76 @@ impl Exec {
                         q.name.clone(),
                     ));
                 }
-                table.columns.push(column);
-                table.rebuild_column_map();
+                let is_generated = column.generated.is_some();
+                let mut updated = self.catalog.require_table(q)?.clone();
+                updated.columns.push(column);
+                updated.rebuild_column_map();
+                if is_generated {
+                    crate::sql::generated::validate_table(&self.catalog, &mut updated)?;
+                }
+                // Serial / identity columns own a sequence, as in CREATE TABLE.
+                for (seq, _col) in &seqs {
+                    self.catalog.create_sequence(&q.schema, seq)?;
+                }
+                *self.catalog.get_table_mut(q).unwrap() = updated;
+                if is_generated {
+                    // Backfill: every existing row gets the computed value
+                    // (PostgreSQL rewrites the table for a STORED column).
+                    self.rewrite_rows_for_generated(q, None)?;
+                }
             }
             AlterTableOperation::DropColumn {
                 column_names,
                 if_exists,
+                drop_behavior,
                 ..
             } => {
+                let cascade = matches!(drop_behavior, Some(sqlparser::ast::DropBehavior::Cascade));
+                let mut names: Vec<String> = column_names.iter().map(ident_name).collect();
+                {
+                    let table = self.catalog.require_table(q)?;
+                    // Generated columns depending on a dropped column block the
+                    // drop (2BP01) unless CASCADE, which drops them too.
+                    let mut i = 0;
+                    while i < names.len() {
+                        let cname = names[i].clone();
+                        if table.column(&cname).is_some() {
+                            for dep in crate::sql::generated::dependents_of(table, &cname)? {
+                                if names.contains(&dep) {
+                                    continue;
+                                }
+                                if !cascade {
+                                    return Err(SqlError::DependentObjectsStillExist {
+                                        object: format!("column {cname} of table {}", q.name),
+                                        detail: format!(
+                                            "column {dep} of table {} depends on column {cname}",
+                                            q.name
+                                        ),
+                                    });
+                                }
+                                names.push(dep);
+                            }
+                        }
+                        i += 1;
+                    }
+                }
                 let table = self.catalog.get_table_mut(q).unwrap();
-                for column_name in column_names {
-                    let cname = ident_name(column_name);
-                    if table.column(&cname).is_none() {
+                for cname in &names {
+                    if table.column(cname).is_none() {
                         if *if_exists {
                             continue;
                         }
-                        return Err(SqlError::UndefinedColumn(cname));
+                        return Err(SqlError::UndefinedColumn(cname.clone()));
                     }
-                    table.columns.retain(|c| c.name != cname);
+                    table.columns.retain(|c| &c.name != cname);
                     for (i, c) in table.columns.iter_mut().enumerate() {
                         c.ordinal = i;
                     }
+                    // Keep the name → position map in step before the next
+                    // lookup (`Table::column` indexes through it).
+                    table.rebuild_column_map();
                 }
                 table.rebuild_column_map();
-                let names: Vec<String> = column_names.iter().map(ident_name).collect();
                 // Drop indexes referencing removed columns.
                 let drop_idx: Vec<String> = self
                     .catalog
@@ -961,25 +1126,63 @@ impl Exec {
                     let ty = crate::sql::eval::parse_data_type(data_type)?;
                     crate::sql::ext::check_type_usable(&self.catalog, &ty)?;
                 }
+                // Generated-column bookkeeping for a type change: a change to
+                // a generated column, or to a column a generation expression
+                // reads, re-validates the expressions and recomputes stored
+                // values for every row.
+                let (is_generated, has_dependents) = {
+                    let table = self.catalog.require_table(q)?;
+                    let col = table
+                        .column(&cname)
+                        .ok_or_else(|| SqlError::UndefinedColumn(cname.clone()))?;
+                    (
+                        col.generated.is_some(),
+                        !crate::sql::generated::dependents_of(table, &cname)?.is_empty(),
+                    )
+                };
                 let table = self.catalog.get_table_mut(q).unwrap();
+                let table_name = table.name.clone();
                 let col = table
                     .column_mut(&cname)
                     .ok_or_else(|| SqlError::UndefinedColumn(cname.clone()))?;
+                let mut retyped = false;
                 match op {
                     AlterColumnOperation::SetNotNull => col.nullable = false,
                     AlterColumnOperation::DropNotNull => col.nullable = true,
+                    AlterColumnOperation::SetDefault { .. } | AlterColumnOperation::DropDefault
+                        if is_generated =>
+                    {
+                        return Err(SqlError::Syntax(format!(
+                            "column \"{cname}\" of relation \"{table_name}\" is a generated column"
+                        )));
+                    }
                     AlterColumnOperation::SetDefault { value } => {
                         col.default = Some(value.to_string())
                     }
                     AlterColumnOperation::DropDefault => col.default = None,
-                    AlterColumnOperation::SetDataType { data_type, .. } => {
+                    AlterColumnOperation::SetDataType {
+                        data_type, using, ..
+                    } => {
+                        if using.is_some() && (is_generated || has_dependents) {
+                            return Err(SqlError::FeatureNotSupported(format!(
+                                "ALTER COLUMN TYPE ... USING on column \"{cname}\", which \
+                                 takes part in a generation expression"
+                            )));
+                        }
                         col.ty = crate::sql::eval::parse_data_type(data_type)?;
+                        retyped = true;
                     }
                     other => {
                         return Err(SqlError::FeatureNotSupported(format!(
                             "ALTER COLUMN operation not supported: {other}"
                         )));
                     }
+                }
+                if retyped && (is_generated || has_dependents) {
+                    let mut updated = self.catalog.require_table(q)?.clone();
+                    crate::sql::generated::validate_table(&self.catalog, &mut updated)?;
+                    *self.catalog.get_table_mut(q).unwrap() = updated;
+                    self.rewrite_rows_for_generated(q, Some(&cname))?;
                 }
             }
             AlterTableOperation::RenameTable { table_name } => {
@@ -988,43 +1191,23 @@ impl Exec {
                     | sqlparser::ast::RenameTableNameKind::To(n) => n,
                 };
                 let (_s, new_name) = split_schema_table(object_name);
+                // Every index survives a rename unchanged — oid, name,
+                // method, opclasses, expression — only its table moves
+                // (PostgreSQL semantics). Re-creating only the PK/unique
+                // indexes used to drop secondary, gin and hnsw indexes.
+                let indexes: Vec<Index> = self
+                    .catalog
+                    .indexes_for_table(&q.schema, &q.name)
+                    .into_iter()
+                    .cloned()
+                    .collect();
                 let mut table = self.catalog.drop_table_qualified(q)?;
                 // Preserve storage + indexes by re-inserting under the new name.
                 table.name = new_name.clone();
-                let new_q = QualifiedName::new(q.schema.clone(), new_name.clone());
-                let cols = table.pk_columns();
-                let pk = table.primary_key.clone();
-                let uniques = table.uniques.clone();
                 self.catalog.insert_table(table)?;
-                if let Some(pk) = pk {
-                    let oid = self.catalog.allocate_oid();
-                    let _ = self.catalog.insert_index(Index {
-                        oid,
-                        name: pk.name,
-                        schema: new_q.schema.clone(),
-                        table: new_name.clone(),
-                        columns: cols,
-                        unique: true,
-                        primary: true,
-                        method: "btree".into(),
-                        opclasses: Vec::new(),
-                        with_options: Vec::new(),
-                    });
-                }
-                for u in uniques {
-                    let oid = self.catalog.allocate_oid();
-                    let _ = self.catalog.insert_index(Index {
-                        oid,
-                        name: format!("{new_name}_{}_key", u.columns.join("_")),
-                        schema: new_q.schema.clone(),
-                        table: new_name.clone(),
-                        columns: u.columns,
-                        unique: true,
-                        primary: false,
-                        method: "btree".into(),
-                        opclasses: Vec::new(),
-                        with_options: Vec::new(),
-                    });
+                for mut idx in indexes {
+                    idx.table = new_name.clone();
+                    let _ = self.catalog.insert_index(idx);
                 }
             }
             AlterTableOperation::AddConstraint { constraint, .. } => {
@@ -1042,6 +1225,11 @@ impl Exec {
                     &mut checks,
                 )?;
                 let table = self.catalog.get_table_mut(q).unwrap();
+                if !fks.is_empty() {
+                    let mut probe = table.clone();
+                    probe.foreign_keys = fks.clone();
+                    check_generated_fk_actions(&probe)?;
+                }
                 if !pk.is_empty() {
                     table.primary_key = Some(PrimaryKey {
                         name: format!("{}_pkey", q.name),
@@ -1064,6 +1252,7 @@ impl Exec {
                         method: "btree".into(),
                         opclasses: Vec::new(),
                         with_options: Vec::new(),
+                        expression: None,
                     });
                 }
                 for u in uniques {
@@ -1084,6 +1273,7 @@ impl Exec {
                         method: "btree".into(),
                         opclasses: Vec::new(),
                         with_options: Vec::new(),
+                        expression: None,
                     });
                 }
             }
@@ -1253,6 +1443,94 @@ impl Exec {
         Ok(ExecResult::empty_command("DROP POLICY"))
     }
 
+    /// Recompute every generated column of every stored row of `q` against
+    /// the table's current catalog definition and rewrite the rows (ALTER
+    /// TABLE ADD COLUMN ... GENERATED backfill, and ALTER COLUMN TYPE of a
+    /// generated or referenced column). `retyped` names a column whose type
+    /// just changed: its in-memory values (decoded with the old type) are
+    /// cast to the new type first and persisted converted. Writes go through
+    /// the statement's mutation set, so they commit or roll back with the
+    /// surrounding transaction like every other DDL effect. NOT NULL and
+    /// CHECK constraints are re-validated on the rewritten rows.
+    fn rewrite_rows_for_generated(
+        &mut self,
+        q: &QualifiedName,
+        retyped: Option<&str>,
+    ) -> Result<()> {
+        let table = self.catalog.require_table(q)?.clone();
+        let plan = self.generated_plan(&table)?;
+        let Some(loaded) = self.tables.get(q) else {
+            return Ok(());
+        };
+        let mut rewritten: Vec<(String, crate::sql::store::RowValues)> = Vec::new();
+        for (rid, values) in &loaded.rows {
+            let mut values = values.clone();
+            if let Some(cname) = retyped
+                && let Some(col) = table.column(cname)
+                && let Some(v) = values.get(cname).cloned()
+                && !v.is_null()
+            {
+                let cast = v.cast(&col.ty).map_err(|_| SqlError::DatatypeMismatch {
+                    column: cname.to_string(),
+                    expected: col.ty.name(),
+                    actual: v.type_of().name(),
+                })?;
+                values.insert(cname.to_string(), cast);
+            }
+            self.apply_generated(&table, &plan, &mut values)?;
+            self.check_row_constraints(&table, &values)?;
+            rewritten.push((rid.clone(), values));
+        }
+        // Check the final set, rather than comparing each new row against the
+        // old indexes: conversions can make two formerly distinct keys equal.
+        let mut candidate = self.tables.get(q).unwrap().as_ref().clone();
+        candidate.meta = table.clone();
+        for rid in candidate.rows.keys().cloned().collect::<Vec<_>>() {
+            candidate.apply_delete(&rid);
+        }
+        for (rid, values) in &rewritten {
+            candidate.check_unique(values, None)?;
+            let new_id = derive_row_id(&table, values).unwrap_or_else(|| rid.clone());
+            candidate.apply_insert(new_id, values.clone());
+        }
+        self.fk_validate_rewrite(&table, &candidate)?;
+        let loaded = std::sync::Arc::make_mut(self.tables.get_mut(q).unwrap());
+        loaded.meta = table.clone();
+        let collection = table.storage_collection.clone();
+        // Only rows whose key-derived id moved are deleted; storage applies the
+        // mutations one by one, so deleting the rest first would leave the
+        // table empty if the rewrite were interrupted.
+        let rewritten: Vec<_> = rewritten
+            .into_iter()
+            .map(|(old, values)| {
+                let new = derive_row_id(&table, &values).unwrap_or_else(|| old.clone());
+                (old, new, values)
+            })
+            .collect();
+        for (old, _, _) in rewritten.iter().filter(|(old, new, _)| old != new) {
+            loaded.apply_delete(old);
+            self.mutations.lock().unwrap().push(Mutation::Delete {
+                collection: collection.clone(),
+                row_id: old.clone(),
+            });
+        }
+        for (old, rid, values) in rewritten {
+            if old == rid {
+                loaded.apply_update(&rid, values.clone());
+            } else {
+                loaded.apply_insert(rid.clone(), values.clone());
+            }
+            let version = loaded.version_of(&rid);
+            let doc = encode_row(&table, &rid, &values, version);
+            self.mutations.lock().unwrap().push(Mutation::Put {
+                collection: collection.clone(),
+                row_id: rid,
+                doc,
+            });
+        }
+        Ok(())
+    }
+
     /// Rename a column in the catalog and rewrite stored rows.
     fn rename_column(&mut self, q: &QualifiedName, old: &str, new: &str) -> Result<()> {
         {
@@ -1261,6 +1539,11 @@ impl Exec {
                 .column_mut(old)
                 .ok_or_else(|| SqlError::UndefinedColumn(old.to_string()))?;
             col.name = new.to_string();
+            for c in &mut table.columns {
+                if let Some(text) = &c.generated {
+                    c.generated = Some(crate::sql::generated::rename_in_expr(text, old, new)?);
+                }
+            }
             if let Some(pk) = &mut table.primary_key {
                 for c in &mut pk.columns {
                     if c == old {
@@ -1296,6 +1579,11 @@ impl Exec {
                         *c = new.to_string();
                     }
                 }
+                // Expression indexes (RFC 0006) name the column in their
+                // key expression too.
+                if let Some(text) = &idx.expression {
+                    idx.expression = Some(crate::sql::generated::rename_in_expr(text, old, new)?);
+                }
                 // Re-insert (drop + insert) to update.
                 let _ = self.catalog.drop_index(Some(&q.schema), &iname, true);
                 let _ = self.catalog.insert_index(idx);
@@ -1307,6 +1595,7 @@ impl Exec {
             let collection = loaded.meta.storage_collection.clone();
             let table_meta = self.catalog.require_table(q)?.clone();
             let mut renamed_rows = Vec::new();
+            loaded.invalidate_fingerprint();
             for (rid, values) in loaded.rows.iter_mut() {
                 if let Some(v) = values.remove(old) {
                     values.insert(new.to_string(), v);
@@ -1325,6 +1614,40 @@ impl Exec {
         }
         Ok(())
     }
+}
+
+/// PostgreSQL rejects referential actions that would write a generated
+/// column: `ON UPDATE CASCADE | SET NULL | SET DEFAULT` and `ON DELETE SET
+/// NULL | SET DEFAULT` on a foreign key containing one (SQLSTATE 42601).
+fn check_generated_fk_actions(table: &Table) -> Result<()> {
+    for fk in &table.foreign_keys {
+        let has_generated = fk
+            .columns
+            .iter()
+            .any(|c| table.column(c).is_some_and(|col| col.generated.is_some()));
+        if !has_generated {
+            continue;
+        }
+        if matches!(
+            fk.on_update,
+            ReferentialAction::Cascade | ReferentialAction::SetNull | ReferentialAction::SetDefault
+        ) {
+            return Err(SqlError::Syntax(format!(
+                "invalid ON UPDATE action for foreign key constraint \"{}\" containing generated column",
+                fk.name
+            )));
+        }
+        if matches!(
+            fk.on_delete,
+            ReferentialAction::SetNull | ReferentialAction::SetDefault
+        ) {
+            return Err(SqlError::Syntax(format!(
+                "invalid ON DELETE action for foreign key constraint \"{}\" containing generated column",
+                fk.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Render a policy expression to its stored SQL text, verifying the text
@@ -1357,6 +1680,14 @@ fn index_with_option(expr: &sqlparser::ast::Expr) -> Result<(String, String)> {
     Err(SqlError::Syntax(format!(
         "invalid index storage parameter: {expr}"
     )))
+}
+
+/// Stand-in for `fts_index::FtsGinDef` without the `fts-index` feature (the
+/// full-text branch of `exec_create_index` is then never taken).
+#[cfg(not(feature = "fts-index"))]
+struct FtsGinDefStub {
+    column: String,
+    expression: Option<String>,
 }
 
 /// Extract a column name from an index column (must be a plain identifier).

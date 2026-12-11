@@ -139,6 +139,17 @@ pub enum RelError {
     #[error("{0}")]
     WindowingError(String),
 
+    /// Misplaced aggregate (SQLSTATE 42803, `grouping_error`), e.g. an
+    /// aggregate inside a column generation expression.
+    #[error("{0}")]
+    GroupingError(String),
+
+    /// A non-DEFAULT value written to a generated column (SQLSTATE 428C9,
+    /// `generated_always`), e.g. `INSERT` of an explicit value into a
+    /// `GENERATED ALWAYS AS (...) STORED` column.
+    #[error("{0}")]
+    GeneratedAlways(String),
+
     /// Invalid recursive-CTE structure (SQLSTATE 42P19), e.g. the recursive
     /// self-reference appearing more than once or inside a subquery.
     #[error("{0}")]
@@ -230,6 +241,8 @@ impl RelError {
             RelError::Syntax(_) => "42601",
             RelError::FeatureNotSupported(_) => "0A000",
             RelError::WindowingError(_) => "42P20",
+            RelError::GroupingError(_) => "42803",
+            RelError::GeneratedAlways(_) => "428C9",
             RelError::InvalidRecursion(_) => "42P19",
             RelError::RaisedException(_) => "P0001",
             RelError::WrongObjectType(_) => "42809",

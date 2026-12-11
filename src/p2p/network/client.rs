@@ -481,9 +481,13 @@ impl IrohClient {
         .await
     }
 
-    /// Shuts down the client.
+    /// Shuts down the client and the backend it shares with its clones.
+    ///
+    /// Call this before exiting: iroh-docs commits writes in batches, so those of
+    /// the last moments (up to 500 ms) are lost if the process just ends.
     pub async fn shutdown(&self) -> Result<()> {
         info!("Shutting down Guardian DB client");
+        self.backend.shutdown().await?;
         info!("Guardian DB client shut down successfully");
         Ok(())
     }

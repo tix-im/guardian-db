@@ -16,7 +16,7 @@ use crate::traits::{
     TracerWrapper,
 };
 use bytes::Bytes;
-use iroh_docs::{AuthorId, Capability, api::Doc, store::Query};
+use iroh_docs::{AuthorId, Capability, api::Doc};
 use opentelemetry::trace::{TracerProvider, noop::NoopTracerProvider};
 use parking_lot::RwLock;
 use serde_json::{Map, Value};
@@ -33,12 +33,68 @@ const NAMESPACE_CACHE_KEY: &[u8] = b"_iroh_docs_doc_namespace_id";
 /// Stored as a single byte: 1 = write-capable, 0 = read-only.
 const WRITABLE_CACHE_KEY: &[u8] = b"_iroh_docs_doc_writable";
 
+#[cfg(feature = "fts-index")]
+pub mod text_index;
+
+/// BLAKE3 digest of stored bytes — the iroh content hash of the entry.
+pub type ContentHash = [u8; 32];
+
+/// One mirrored entry: the stored (still encoded) bytes and their hash.
+#[derive(Clone)]
+struct MirrorEntry {
+    value: Vec<u8>,
+    hash: ContentHash,
+}
+
 /// Local in-memory index that mirrors the iroh-docs document state.
 ///
 /// Updated atomically after each put/delete operation,
-/// serving as a synchronous cache for StoreIndex queries.
+/// serving as a synchronous cache for StoreIndex queries. Each entry also
+/// records the BLAKE3 hash of its stored bytes (equal to the iroh-docs
+/// content hash), so refreshes only fetch content that changed and derived
+/// indexes can detect changes without comparing bytes.
+///
+/// Refresh coordination: `refresh_lock` serializes refreshes across their async
+/// snapshot/fetch/apply work; it does not block local mutations. A refresh takes
+/// its hash snapshot and `generation` under the `index` read lock. Local puts,
+/// deletes and clears bump `generation` while holding the `index` write lock,
+/// so the data change and its version are atomic to snapshot/apply observers.
+/// Whenever both locks are needed, the order is `index` then `versions`.
+/// At apply time, per-key `versions` newer than the snapshot protect local
+/// changes from stale refresh upserts/removals. Deleted keys retain version
+/// tombstones: removing them would allow an in-flight refresh to resurrect a
+/// deleted value. `cleared` is a store-wide tombstone protecting every key from
+/// snapshots predating a clear, allowing that clear to discard per-key versions.
 pub struct DocumentStoreIndex {
-    index: Arc<RwLock<HashMap<String, Vec<u8>>>>,
+    index: Arc<RwLock<HashMap<String, MirrorEntry>>>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
+    versions: Arc<RwLock<HashMap<String, u64>>>,
+    cleared: Arc<std::sync::atomic::AtomicU64>,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// What an incremental refresh changed in the mirror.
+#[derive(Debug, Default, Clone)]
+pub struct IndexDelta {
+    /// New or changed entries: `(key, stored bytes, content hash)`.
+    pub upserts: Vec<(String, Vec<u8>, ContentHash)>,
+    /// Keys no longer present.
+    pub removals: Vec<String>,
+}
+
+impl IndexDelta {
+    pub fn is_empty(&self) -> bool {
+        self.upserts.is_empty() && self.removals.is_empty()
+    }
+
+    /// Every key the delta touched.
+    pub fn keys(&self) -> Vec<String> {
+        self.upserts
+            .iter()
+            .map(|(k, _, _)| k.clone())
+            .chain(self.removals.iter().cloned())
+            .collect()
+    }
 }
 
 impl Default for DocumentStoreIndex {
@@ -51,12 +107,34 @@ impl DocumentStoreIndex {
     pub fn new() -> Self {
         Self {
             index: Arc::new(RwLock::new(HashMap::new())),
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            versions: Arc::new(RwLock::new(HashMap::new())),
+            cleared: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
     pub fn get_value(&self, key: &str) -> Option<Vec<u8>> {
         let guard = self.index.read();
-        guard.get(key).cloned()
+        guard.get(key).map(|e| e.value.clone())
+    }
+
+    /// The stored bytes and content hash of `key`.
+    pub fn entry(&self, key: &str) -> Option<(Vec<u8>, ContentHash)> {
+        let guard = self.index.read();
+        guard.get(key).map(|e| (e.value.clone(), e.hash))
+    }
+
+    /// The content hash of `key`.
+    pub fn hash_of(&self, key: &str) -> Option<ContentHash> {
+        let guard = self.index.read();
+        guard.get(key).map(|e| e.hash)
+    }
+
+    /// Every `(key, content hash)` pair.
+    pub fn hashes(&self) -> Vec<(String, ContentHash)> {
+        let guard = self.index.read();
+        guard.iter().map(|(k, e)| (k.clone(), e.hash)).collect()
     }
 
     pub fn keys(&self) -> Vec<String> {
@@ -64,19 +142,74 @@ impl DocumentStoreIndex {
         guard.keys().cloned().collect()
     }
 
+    /// Insert stored bytes, hashing them.
     pub fn insert(&self, key: String, value: Vec<u8>) {
+        let hash = *blake3::hash(&value).as_bytes();
+        self.insert_hashed(key, value, hash);
+    }
+
+    /// Insert stored bytes whose content hash is already known.
+    pub fn insert_hashed(&self, key: String, value: Vec<u8>, hash: ContentHash) {
         let mut guard = self.index.write();
-        guard.insert(key, value);
+        guard.insert(key.clone(), MirrorEntry { value, hash });
+        let version = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.versions.write().insert(key, version);
+    }
+
+    /// Apply a refresh in one step: insert `delta.upserts`, then remove every
+    /// key not in `present` (recording the removals in the delta).
+    fn apply_refresh(
+        &self,
+        delta: &mut IndexDelta,
+        present: &std::collections::HashSet<String>,
+        generation: u64,
+    ) {
+        let mut guard = self.index.write();
+        let versions = self.versions.read();
+        let cleared = self.cleared.load(std::sync::atomic::Ordering::Relaxed) > generation;
+        let changed = |key: &str| cleared || versions.get(key).is_some_and(|v| *v > generation);
+        delta.upserts.retain(|(key, _, _)| !changed(key));
+        for (k, v, h) in &delta.upserts {
+            guard.insert(
+                k.clone(),
+                MirrorEntry {
+                    value: v.clone(),
+                    hash: *h,
+                },
+            );
+        }
+        guard.retain(|k, _| {
+            let keep = present.contains(k) || changed(k);
+            if !keep {
+                delta.removals.push(k.clone());
+            }
+            keep
+        });
     }
 
     pub fn remove(&self, key: &str) {
         let mut guard = self.index.write();
         guard.remove(key);
+        let version = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.versions.write().insert(key.to_owned(), version);
     }
 
     pub fn clear_all(&self) {
         let mut guard = self.index.write();
         guard.clear();
+        let version = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.cleared
+            .store(version, std::sync::atomic::Ordering::Relaxed);
+        self.versions.write().clear();
     }
 
     pub fn len(&self) -> usize {
@@ -90,33 +223,45 @@ impl DocumentStoreIndex {
     }
 }
 
-/// Rebuilds the in-memory index from the current state of the iroh-docs document.
-/// Shared between `sync_index_from_docs` and the reactive live-sync task.
+/// Brings the in-memory index in line with the current state of the iroh-docs
+/// document, incrementally: content is only fetched for keys whose content hash
+/// changed, and keys that are gone (deleted, empty, or unreadable) are removed.
+/// The resulting mirror is identical to a full clear-and-reload. Shared between
+/// `sync_index_from_docs` and the reactive live-sync task.
 async fn refresh_doc_index(
     docs: &WillowDocs,
     doc: &Doc,
     client: &Arc<IrohClient>,
     index: &Arc<DocumentStoreIndex>,
-) -> Result<usize> {
-    let entries = docs
-        .get_many(doc, Query::single_latest_per_key().build())
-        .await?;
+) -> Result<IndexDelta> {
+    let _refresh = index.refresh_lock.lock().await;
+    let (before, generation) = {
+        let guard = index.index.read();
+        (
+            guard
+                .iter()
+                .map(|(k, v)| (k.clone(), v.hash))
+                .collect::<HashMap<_, _>>(),
+            index.generation.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    };
+    let entries = docs.live_records(doc).await?;
 
-    index.clear_all();
-    let mut count = 0;
+    let mut delta = IndexDelta::default();
+    let mut present = std::collections::HashSet::with_capacity(entries.len());
 
-    for entry in &entries {
-        let key = String::from_utf8_lossy(entry.key()).to_string();
-
-        if entry.content_len() == 0 {
+    for (key, entry) in entries {
+        let hash = *entry.content_hash().as_bytes();
+        if before.get(&key) == Some(&hash) {
+            present.insert(key);
             continue;
         }
 
         let hash_str = entry.content_hash().to_hex();
         match client.cat_bytes(&hash_str).await {
             Ok(value) => {
-                index.insert(key, value);
-                count += 1;
+                present.insert(key.clone());
+                delta.upserts.push((key, value, hash));
             }
             Err(e) => {
                 warn!("Failed to read content for key from iroh-docs: {:?}", e);
@@ -124,12 +269,34 @@ async fn refresh_doc_index(
         }
     }
 
+    index.apply_refresh(&mut delta, &present, generation);
+
     debug!(
-        "DocumentStore index synchronized from iroh-docs: {} entries",
-        count
+        entries = present.len(),
+        changed = delta.upserts.len(),
+        removed = delta.removals.len(),
+        "DocumentStore index synchronized from iroh-docs"
     );
-    Ok(count)
+    Ok(delta)
 }
+
+/// Where mirror changes are forwarded for derived indexes.
+#[cfg(feature = "fts-index")]
+type TextHook = Arc<text_index::StoreTextIndexer>;
+
+/// Without `fts-index` there is nothing to feed.
+#[cfg(not(feature = "fts-index"))]
+#[derive(Clone)]
+struct TextHook;
+
+/// Forward the keys a mirror change touched to the full-text indexes.
+#[cfg(feature = "fts-index")]
+async fn feed_text(hook: &TextHook, keys: Vec<String>) {
+    hook.sync_keys(keys).await;
+}
+
+#[cfg(not(feature = "fts-index"))]
+async fn feed_text(_hook: &TextHook, _keys: Vec<String>) {}
 
 impl StoreIndex for DocumentStoreIndex {
     type Error = GuardianError;
@@ -141,7 +308,7 @@ impl StoreIndex for DocumentStoreIndex {
 
     fn get_bytes(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, Self::Error> {
         let guard = self.index.read();
-        Ok(guard.get(key).cloned())
+        Ok(guard.get(key).map(|e| e.value.clone()))
     }
 
     fn keys(&self) -> std::result::Result<Vec<String>, Self::Error> {
@@ -170,8 +337,7 @@ impl StoreIndex for DocumentStoreIndex {
     }
 
     fn clear(&mut self) -> std::result::Result<(), Self::Error> {
-        let mut guard = self.index.write();
-        guard.clear();
+        self.clear_all();
         Ok(())
     }
 }
@@ -185,7 +351,7 @@ impl StoreIndex for DocumentStoreIndex {
 /// # Architecture
 ///
 /// - **Backend**: iroh-docs (Willow range-based reconciliation)
-/// - **Write**: `doc.set_bytes()` / `doc.del()` via WillowDocs
+/// - **Write**: `put_record()` / `delete_record()` via WillowDocs
 /// - **Read**: Local in-memory index mirroring the iroh-docs state
 /// - **Sync**: Automatic via Willow (no manual gossip heads)
 /// - **Local index**: In-memory HashMap mirroring the iroh-docs state
@@ -233,6 +399,8 @@ pub struct GuardianDBDocumentStore {
     /// `unmarshal`, so the codec sees serialized documents and the index mirrors the
     /// **stored** form. See [`crate::stores::payload_codec`].
     payload_codec: SharedPayloadCodec,
+    /// Native full-text indexes fed from every mirror change (`fts-index`).
+    text: TextHook,
 }
 
 #[async_trait::async_trait]
@@ -246,6 +414,8 @@ impl Store for GuardianDBDocumentStore {
 
     async fn close(&self) -> std::result::Result<(), Self::Error> {
         debug!("Starting DocumentStore close operation (iroh-docs backend)");
+        #[cfg(feature = "fts-index")]
+        self.text.close().await;
         if let Err(e) = self.docs.close_doc(&self.doc_handle).await {
             warn!("Failed to close iroh-docs document: {:?}", e);
         }
@@ -260,6 +430,10 @@ impl Store for GuardianDBDocumentStore {
     fn index(&self) -> Box<dyn crate::traits::StoreIndex<Error = GuardianError> + Send + Sync> {
         Box::new(DocumentStoreIndex {
             index: self.index.index.clone(),
+            generation: self.index.generation.clone(),
+            versions: self.index.versions.clone(),
+            cleared: self.index.cleared.clone(),
+            refresh_lock: self.index.refresh_lock.clone(),
         })
     }
 
@@ -273,6 +447,8 @@ impl Store for GuardianDBDocumentStore {
 
     async fn drop(&self) -> std::result::Result<(), Self::Error> {
         debug!("Starting DocumentStore drop operation (iroh-docs backend)");
+        #[cfg(feature = "fts-index")]
+        self.text.destroy().await;
         self.index.clear_all();
         let namespace_id = self.doc_handle.id();
         if let Err(e) = self.docs.drop_doc(namespace_id).await {
@@ -333,7 +509,7 @@ impl Store for GuardianDBDocumentStore {
         self.access_controller.as_ref()
     }
 
-    /// Translates an Operation into iroh-docs operations (set_bytes/del).
+    /// Translates an Operation into iroh-docs operations (put_record/delete_record).
     /// Returns a synthetic Entry for compatibility with the Store trait.
     async fn add_operation(
         &self,
@@ -351,24 +527,22 @@ impl Store for GuardianDBDocumentStore {
                 // codec exactly like the other write paths.
                 let stored = self.encode_value(&key, op.value().to_vec())?;
                 self.docs
-                    .set_bytes(
+                    .put_record(
                         &self.doc_handle,
                         self.author_id,
-                        Bytes::from(key.clone().into_bytes()),
+                        &key,
                         Bytes::from(stored.clone()),
                     )
                     .await?;
-                self.index.insert(key, stored);
+                self.index.insert(key.clone(), stored);
+                feed_text(&self.text, vec![key]).await;
             }
             "DEL" => {
                 self.docs
-                    .del(
-                        &self.doc_handle,
-                        self.author_id,
-                        Bytes::from(key.clone().into_bytes()),
-                    )
+                    .delete_record(&self.doc_handle, self.author_id, &key)
                     .await?;
                 self.index.remove(&key);
+                feed_text(&self.text, vec![key]).await;
             }
             other => {
                 return Err(GuardianError::Store(format!(
@@ -483,8 +657,14 @@ impl GuardianDBDocumentStore {
     /// Synchronizes the local index with the current state of the iroh-docs document.
     ///
     /// Queries all document entries and rebuilds the in-memory index.
+    /// Returns the number of entries in the index afterwards.
     pub async fn sync_index_from_docs(&self) -> Result<usize> {
-        refresh_doc_index(&self.docs, &self.doc_handle, &self.client, &self.index).await
+        let delta =
+            refresh_doc_index(&self.docs, &self.doc_handle, &self.client, &self.index).await?;
+        if !delta.is_empty() {
+            feed_text(&self.text, delta.keys()).await;
+        }
+        Ok(self.index.len())
     }
 
     /// Starts a background task that keeps the in-memory index synchronized with the
@@ -494,6 +674,7 @@ impl GuardianDBDocumentStore {
         let doc = self.doc_handle.clone();
         let client = self.client.clone();
         let index = self.index.clone();
+        let text = self.text.clone();
 
         tokio::spawn(async move {
             let mut stream = match doc.subscribe().await {
@@ -519,8 +700,13 @@ impl GuardianDBDocumentStore {
                         | Ok(LiveEvent::PendingContentReady)
                         | Ok(LiveEvent::SyncFinished(_))
                 );
-                if is_remote && let Err(e) = refresh_doc_index(&docs, &doc, &client, &index).await {
-                    warn!("Failed to update Document index via live sync: {:?}", e);
+                if !is_remote {
+                    continue;
+                }
+                match refresh_doc_index(&docs, &doc, &client, &index).await {
+                    Ok(delta) if !delta.is_empty() => feed_text(&text, delta.keys()).await,
+                    Ok(_) => {}
+                    Err(e) => warn!("Failed to update Document index via live sync: {:?}", e),
                 }
             }
             debug!("Live index sync terminated for Document store");
@@ -752,6 +938,18 @@ impl GuardianDBDocumentStore {
         let index = Arc::new(DocumentStoreIndex::new());
         // Address trait already requires Send + Sync, so this coercion is safe
         let cached_address: Arc<dyn Address + Send + Sync> = addr as Arc<dyn Address + Send + Sync>;
+        let payload_codec = codec_or_identity(options.payload_codec);
+
+        #[cfg(feature = "fts-index")]
+        let text: TextHook = Arc::new(text_index::StoreTextIndexer::new(
+            index.clone(),
+            payload_codec.clone(),
+            cached_address.to_string(),
+            &options.directory,
+            doc_handle.id().as_bytes(),
+        ));
+        #[cfg(not(feature = "fts-index"))]
+        let text = TextHook;
 
         let store = GuardianDBDocumentStore {
             docs,
@@ -772,7 +970,8 @@ impl GuardianDBDocumentStore {
             empty_log,
             blob_store,
             writable,
-            payload_codec: codec_or_identity(options.payload_codec),
+            payload_codec,
+            text,
         };
 
         // Synchronize the local index with the iroh-docs document state.
@@ -947,10 +1146,10 @@ impl GuardianDBDocumentStore {
 
         // Write directly to iroh-docs (Willow handles sync).
         self.docs
-            .set_bytes(
+            .put_record(
                 &self.doc_handle,
                 self.author_id,
-                Bytes::from(key.clone().into_bytes()),
+                &key,
                 Bytes::from(stored.clone()),
             )
             .await
@@ -960,6 +1159,7 @@ impl GuardianDBDocumentStore {
 
         // Update the local index immediately (stored form).
         self.index.insert(key.clone(), stored);
+        feed_text(&self.text, vec![key.clone()]).await;
 
         debug!("PUT key='{}' ({} bytes) via iroh-docs", key, data.len());
 
@@ -980,13 +1180,8 @@ impl GuardianDBDocumentStore {
         }
 
         // Remove from iroh-docs (Willow handles sync).
-        let deleted = self
-            .docs
-            .del(
-                &self.doc_handle,
-                self.author_id,
-                Bytes::from(document_id.as_bytes().to_vec()),
-            )
+        self.docs
+            .delete_record(&self.doc_handle, self.author_id, document_id)
             .await
             .map_err(|e| {
                 GuardianError::Store(format!(
@@ -997,11 +1192,9 @@ impl GuardianDBDocumentStore {
 
         // Update the local index immediately.
         self.index.remove(document_id);
+        feed_text(&self.text, vec![document_id.to_string()]).await;
 
-        debug!(
-            "DEL key='{}' ({} entries removed) via iroh-docs",
-            document_id, deleted
-        );
+        debug!("DEL key='{}' via iroh-docs", document_id);
 
         Ok(Operation::new(
             Some(document_id.to_string()),
@@ -1012,7 +1205,7 @@ impl GuardianDBDocumentStore {
 
     /// `&self` variant of [`put`](Self::put), for callers holding a shared reference
     /// (e.g. the admin RPC over `Arc<dyn Store>`). The write path is interior-mutable
-    /// (iroh-docs `set_bytes` + the index's own locking), so no `&mut self` is needed.
+    /// (iroh-docs `put_record` + the index's own locking), so no `&mut self` is needed.
     #[instrument(level = "debug", skip(self, document))]
     pub async fn put_impl(&self, document: Document) -> Result<Operation> {
         self.ensure_writable()?;
@@ -1023,10 +1216,10 @@ impl GuardianDBDocumentStore {
         let stored = self.encode_value(&key, data.clone())?;
 
         self.docs
-            .set_bytes(
+            .put_record(
                 &self.doc_handle,
                 self.author_id,
-                Bytes::from(key.clone().into_bytes()),
+                &key,
                 Bytes::from(stored.clone()),
             )
             .await
@@ -1035,6 +1228,7 @@ impl GuardianDBDocumentStore {
             })?;
 
         self.index.insert(key.clone(), stored);
+        feed_text(&self.text, vec![key.clone()]).await;
         Ok(Operation::new(Some(key), "PUT".to_string(), Some(data)))
     }
 
@@ -1052,11 +1246,7 @@ impl GuardianDBDocumentStore {
         }
 
         self.docs
-            .del(
-                &self.doc_handle,
-                self.author_id,
-                Bytes::from(document_id.as_bytes().to_vec()),
-            )
+            .delete_record(&self.doc_handle, self.author_id, document_id)
             .await
             .map_err(|e| {
                 GuardianError::Store(format!(
@@ -1066,6 +1256,7 @@ impl GuardianDBDocumentStore {
             })?;
 
         self.index.remove(document_id);
+        feed_text(&self.text, vec![document_id.to_string()]).await;
         Ok(Operation::new(
             Some(document_id.to_string()),
             "DEL".to_string(),
@@ -1119,14 +1310,14 @@ impl GuardianDBDocumentStore {
             to_add.push((key, data));
         }
 
-        // Each document is an individual set_bytes (iroh-docs has no batch API).
+        // Each document is an individual put_record (iroh-docs has no batch API).
         for (key, data) in &to_add {
             let stored = self.encode_value(key, data.clone())?;
             self.docs
-                .set_bytes(
+                .put_record(
                     &self.doc_handle,
                     self.author_id,
-                    Bytes::from(key.clone().into_bytes()),
+                    key,
                     Bytes::from(stored.clone()),
                 )
                 .await
@@ -1136,6 +1327,7 @@ impl GuardianDBDocumentStore {
 
             // Update the local index immediately (stored form).
             self.index.insert(key.clone(), stored);
+            feed_text(&self.text, vec![key.clone()]).await;
         }
 
         debug!("PUTALL {} documents via iroh-docs", to_add.len());
@@ -1235,6 +1427,35 @@ impl GuardianDBDocumentStore {
     }
 }
 
+#[cfg(feature = "fts-index")]
+#[async_trait::async_trait]
+impl crate::traits::FullTextSearch for GuardianDBDocumentStore {
+    async fn ensure_text_index(&self, spec: crate::traits::TextIndexSpec) -> Result<()> {
+        self.text.ensure(spec).await
+    }
+
+    async fn drop_text_index(&self, name: &str) -> Result<()> {
+        self.text.drop_index(name).await
+    }
+
+    async fn text_indexes(&self) -> Result<Vec<crate::traits::TextIndexSpec>> {
+        Ok(self.text.specs())
+    }
+
+    async fn search(
+        &self,
+        index: &str,
+        query: &str,
+        opts: crate::traits::SearchOptions,
+    ) -> Result<Vec<crate::traits::SearchHit>> {
+        self.text.search(index, query, opts).await
+    }
+
+    fn text_index_stats(&self, index: &str) -> Option<text_index::TextIndexStats> {
+        self.text.stats(index)
+    }
+}
+
 /// Returns a closure that extracts a field from a `serde_json::Value::Object`.
 ///
 /// The returned closure captures the `key_field` for later use.
@@ -1287,5 +1508,54 @@ pub fn default_store_opts_for_map(key_field: &str) -> CreateDocumentDBOptions {
         key_extractor: Arc::new(map_key_extractor(key_field.to_string())),
 
         item_factory: Arc::new(|| Value::Object(Map::new())),
+    }
+}
+
+#[cfg(test)]
+mod mirror_refresh_tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn stale_refresh_does_not_override_local_changes() {
+        let index = DocumentStoreIndex::new();
+        index.insert("existing".into(), b"old".to_vec());
+        let generation = index.generation.load(Ordering::Relaxed);
+        index.insert("existing".into(), b"new".to_vec());
+        index.insert("added".into(), b"local".to_vec());
+        let mut delta = IndexDelta {
+            upserts: vec![("existing".into(), b"stale".to_vec(), [0; 32])],
+            removals: vec![],
+        };
+        index.apply_refresh(&mut delta, &HashSet::new(), generation);
+        assert!(delta.is_empty());
+        assert_eq!(index.get_value("existing"), Some(b"new".to_vec()));
+        assert_eq!(index.get_value("added"), Some(b"local".to_vec()));
+    }
+
+    #[test]
+    fn refresh_applies_unrelated_changes_and_respects_tombstones() {
+        let index = DocumentStoreIndex::new();
+        index.insert("deleted".into(), b"old".to_vec());
+        let generation = index.generation.load(Ordering::Relaxed);
+        index.remove("deleted");
+        index.insert("local".into(), b"local".to_vec());
+        let mut delta = IndexDelta {
+            upserts: vec![
+                ("deleted".into(), b"stale".to_vec(), [1; 32]),
+                ("remote".into(), b"remote".to_vec(), [2; 32]),
+            ],
+            removals: vec![],
+        };
+        index.apply_refresh(
+            &mut delta,
+            &HashSet::from(["deleted".into(), "remote".into()]),
+            generation,
+        );
+        assert_eq!(delta.keys(), vec!["remote"]);
+        assert_eq!(index.get_value("deleted"), None);
+        assert_eq!(index.get_value("local"), Some(b"local".to_vec()));
+        assert_eq!(index.get_value("remote"), Some(b"remote".to_vec()));
     }
 }

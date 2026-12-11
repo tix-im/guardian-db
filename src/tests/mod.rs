@@ -8,6 +8,8 @@ pub mod base_store_test;
 pub mod batch_processor_test;
 pub mod connection_pool_test;
 pub mod crdt_log_test;
+#[cfg(all(feature = "messaging", feature = "fts-index"))]
+pub mod document_store_fts_test;
 #[cfg(feature = "messaging")]
 pub mod document_store_test;
 #[cfg(feature = "messaging")]

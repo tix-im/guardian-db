@@ -100,6 +100,42 @@ impl Exec {
                 .collect()
         };
 
+        // Generated columns (PostgreSQL rejects these at parse time, so even
+        // a zero-row source fails): only the `DEFAULT` keyword may target
+        // one, and an ON CONFLICT DO UPDATE may only set one to DEFAULT.
+        let gen_plan = self.generated_plan(&table)?;
+        if !gen_plan.is_empty() {
+            let is_generated = |c: &str| table.column(c).is_some_and(|c| c.generated.is_some());
+            if let Some(src) = &insert.source {
+                match src.body.as_ref() {
+                    sqlparser::ast::SetExpr::Values(values) => {
+                        for row in &values.rows {
+                            for (col, expr) in target_cols.iter().zip(&row.content) {
+                                if is_generated(col) && !is_default_expr(expr) {
+                                    return Err(crate::sql::generated::insert_non_default(col));
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(col) = target_cols.iter().find(|c| is_generated(c)) {
+                            return Err(crate::sql::generated::insert_non_default(col));
+                        }
+                    }
+                }
+            }
+            if let Some(OnInsert::OnConflict(oc)) = &insert.on
+                && let OnConflictAction::DoUpdate(du) = &oc.action
+            {
+                for a in &du.assignments {
+                    let col = assignment_column(&a.target)?;
+                    if is_generated(&col) && !is_default_expr(&a.value) {
+                        return Err(crate::sql::generated::update_non_default(&col));
+                    }
+                }
+            }
+        }
+
         // Build the per-row provided column maps. Handles VALUES (including the
         // `DEFAULT` keyword per cell), `DEFAULT VALUES` (no source), and SELECT
         // sources.
@@ -153,7 +189,7 @@ impl Exec {
             // trigger-final values; and the row id derives last (a trigger
             // may rewrite primary-key columns).
             let values = self.build_row(&table, provided)?;
-            let values = if has_triggers {
+            let mut values = if has_triggers {
                 match self.fire_before_row(&table, TriggerOp::Insert, None, Some(values), None)? {
                     Some(v) => v,
                     // Suppressed (`RETURN NULL`): not inserted, not counted,
@@ -163,6 +199,10 @@ impl Exec {
             } else {
                 values
             };
+            // Generated columns are computed after BEFORE ROW triggers (so
+            // they see trigger-final inputs, and a trigger cannot override
+            // them) and before NOT NULL / CHECK — PostgreSQL's ordering.
+            self.apply_generated(&table, &gen_plan, &mut values)?;
             self.check_row_constraints(&table, &values)?;
             let row_id =
                 derive_row_id(&table, &values).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -233,7 +273,7 @@ impl Exec {
                             // (existing → new), suppression skips the update
                             // (PostgreSQL), and constraints re-run on the
                             // trigger-final values.
-                            let new_vals = if has_triggers {
+                            let mut new_vals = if has_triggers {
                                 match self.fire_before_row(
                                     &table,
                                     TriggerOp::Update,
@@ -247,9 +287,9 @@ impl Exec {
                             } else {
                                 new_vals
                             };
-                            if has_triggers {
-                                self.check_row_constraints(&table, &new_vals)?;
-                            }
+                            self.apply_generated(&table, &gen_plan, &mut new_vals)?;
+                            self.check_row_constraints(&table, &new_vals)?;
+                            self.check_unique_for(&q, &new_vals, Some(&existing_id))?;
                             self.rls_check_new_row(
                                 &q,
                                 &table,
@@ -540,6 +580,11 @@ impl Exec {
         let mut new_values = existing.clone();
         for a in assignments {
             let col = assignment_column(&a.target)?;
+            if is_default_expr(&a.value)
+                && table.column(&col).is_some_and(|c| c.generated.is_some())
+            {
+                continue; // `SET gen = DEFAULT`: recomputed below
+            }
             let frames = [
                 Frame {
                     schema: &table_schema,
@@ -554,7 +599,6 @@ impl Exec {
             let coerced = coerce_to_col(value, table, &col)?;
             new_values.insert(col, coerced);
         }
-        self.check_constraints(table, &new_values)?;
         Ok(Some(new_values))
     }
 
@@ -581,6 +625,19 @@ impl Exec {
         } else {
             None
         };
+        // Generated columns may only be SET to DEFAULT (checked up front,
+        // like PostgreSQL's parse-time check, so zero-row updates fail too).
+        let gen_plan = self.generated_plan(&table)?;
+        if !gen_plan.is_empty() {
+            for a in &update.assignments {
+                let col = assignment_column(&a.target)?;
+                if table.column(&col).is_some_and(|c| c.generated.is_some())
+                    && !is_default_expr(&a.value)
+                {
+                    return Err(crate::sql::generated::update_non_default(&col));
+                }
+            }
+        }
         if has_triggers {
             // BEFORE STATEMENT fires before the snapshot below, so its
             // writes to the target table are visible to this statement's own
@@ -629,6 +686,11 @@ impl Exec {
             let mut new_values = values.clone();
             for a in &update.assignments {
                 let col = assignment_column(&a.target)?;
+                if is_default_expr(&a.value)
+                    && table.column(&col).is_some_and(|c| c.generated.is_some())
+                {
+                    continue; // `SET gen = DEFAULT`: recomputed below
+                }
                 let frame = Frame {
                     schema: &schema,
                     row: &tuple,
@@ -636,6 +698,17 @@ impl Exec {
                 let value = self.eval(&a.value, &[frame])?;
                 let coerced = coerce_to_col(value, &table, &col)?;
                 new_values.insert(col, coerced);
+            }
+            // Preserve the existing trigger-visible value when speculative
+            // recomputation fails; the final computation follows the trigger.
+            if has_triggers {
+                let mut preview = new_values.clone();
+                if self
+                    .apply_generated(&table, &gen_plan, &mut preview)
+                    .is_ok()
+                {
+                    new_values = preview;
+                }
             }
             // BEFORE ROW triggers run on the assignment result, before
             // NOT NULL/CHECK/row security (which then apply to the
@@ -648,12 +721,15 @@ impl Exec {
                     Some(new_values),
                     set_cols.as_ref(),
                 )? {
-                    Some(v) => new_values = v,
+                    Some(v) => {
+                        new_values = v;
+                    }
                     // Suppressed: the row keeps its old values and is
                     // excluded from the count and RETURNING.
                     None => continue,
                 }
             }
+            self.apply_generated(&table, &gen_plan, &mut new_values)?;
             self.check_row_constraints(&table, &new_values)?;
             // Row security: the updated row must pass UPDATE WITH CHECK
             // (falling back to USING), like PostgreSQL.

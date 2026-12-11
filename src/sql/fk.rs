@@ -186,6 +186,85 @@ fn display_vals(vals: &[SqlValue]) -> String {
 }
 
 impl Exec {
+    /// Validate the complete post-rewrite view before staging any DDL writes.
+    /// This deliberately checks immediately, including deferred constraints:
+    /// an ALTER TYPE rewrite must not publish a view with orphaned rows.
+    pub(crate) fn fk_validate_rewrite(
+        &self,
+        table: &Table,
+        candidate: &crate::sql::store::LoadedTable,
+    ) -> Result<()> {
+        let q = table.qualified();
+        let mut constraints: Vec<(QualifiedName, ForeignKey)> = table
+            .foreign_keys
+            .iter()
+            .cloned()
+            .map(|fk| (q.clone(), fk))
+            .collect();
+        for (child, fk) in self.catalog.referencing_foreign_keys(&q) {
+            if child != q {
+                constraints.push((child, fk.clone()));
+            }
+        }
+        for (child_q, fk) in constraints {
+            let child = if child_q == q {
+                candidate
+            } else {
+                self.fk_loaded(&child_q)?
+            };
+            let parent_q = self.fk_parent(&fk)?;
+            let parent = if parent_q == q {
+                candidate
+            } else {
+                self.fk_loaded(&parent_q)?
+            };
+            for row in child.rows.values() {
+                let vals = fk_values(&fk, row);
+                let nulls = vals.iter().filter(|v| v.is_null()).count();
+                if nulls > 0 {
+                    if fk.match_type == MatchType::Full && nulls != vals.len() {
+                        return Err(SqlError::ForeignKeyViolation {
+                            table: child.meta.name.clone(),
+                            constraint: fk.name.clone(),
+                            detail:
+                                "MATCH FULL does not allow mixing of null and nonnull key values."
+                                    .into(),
+                        });
+                    }
+                    continue;
+                }
+                let key = composite_key(&vals);
+                let present = if let Some(idx) = parent
+                    .indexes
+                    .iter()
+                    .find(|idx| idx.meta.columns == fk.ref_columns)
+                {
+                    !idx.data
+                        .get(key.as_deref().expect("non-null FK key"))
+                        .is_empty()
+                } else {
+                    parent
+                        .rows
+                        .values()
+                        .any(|r| composite_key(&ref_values(&fk, r)) == key)
+                };
+                if !present {
+                    return Err(SqlError::ForeignKeyViolation {
+                        table: child.meta.name.clone(),
+                        constraint: fk.name.clone(),
+                        detail: format!(
+                            "Key ({})=({}) is not present in table \"{}\".",
+                            fk.columns.join(", "),
+                            display_vals(&vals),
+                            fk.ref_table
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Child-side enforcement for one row about to be written to `table`:
     /// every foreign key must be satisfied. With `old` given (an UPDATE), FKs
     /// whose column values did not change are skipped, like PostgreSQL's RI
@@ -784,6 +863,9 @@ impl Exec {
         queue: &mut VecDeque<RiWork>,
     ) -> Result<()> {
         let table = self.fk_loaded(child_q)?.meta.clone();
+        // Generated columns follow the rewritten FK columns (computed before
+        // the fixpoint comparison and constraint checks).
+        let new = self.compute_generated(&table, new)?;
         // Fixpoint guard: an action that changes nothing produces no write and
         // no further work (this is what terminates ON UPDATE CASCADE chains).
         let all_cols: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
