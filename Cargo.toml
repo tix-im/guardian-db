@@ -201,7 +201,7 @@ hnsw_rs = { version = "0.3", default-features = false, optional = true }
 
 [dev-dependencies]
 tokio-test = "0.4"
-criterion = "0.8.0"
+criterion = { version = "0.8.0", features = ["async_tokio"] }
 dialoguer = "0.12.0"
 console = "0.16.4"
 chrono = "0.4"
@@ -355,10 +355,6 @@ required-features = ["compute"]
 name = "compute_sdk"
 path = "tests/compute_sdk.rs"
 required-features = ["compute"]
-
-[[bench]]
-name = "iroh_gossipsub_performance"
-harness = false
 
 [[bench]]
 name = "odm_benchmark"
