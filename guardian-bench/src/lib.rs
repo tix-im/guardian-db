@@ -29,6 +29,10 @@ pub mod resources;
 pub mod sysinfo;
 pub mod workload;
 
+// Only the `cg_*` benches use it, but optional dev-dependencies do not exist.
+#[cfg(feature = "callgrind")]
+use gungraun as _;
+
 use cli::{Cli, Command, GlobalArgs};
 use envelope::Envelope;
 use std::path::{Path, PathBuf};

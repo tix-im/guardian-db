@@ -185,6 +185,7 @@ impl BuildInfo {
     pub fn current() -> Self {
         let mut features = Vec::new();
         for (enabled, name) in [
+            (cfg!(feature = "callgrind"), "callgrind"),
             (cfg!(feature = "pgwire"), "pgwire"),
             (cfg!(feature = "sql"), "sql"),
         ] {
