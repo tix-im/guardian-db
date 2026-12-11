@@ -40,9 +40,10 @@ at storage, it runs your business logic on the network too.
 ## tixim integration (this fork)
 
 This is the `poelzi/guardian-db` fork consumed by tixim as a git-pinned
-dependency (spec `064-guardian-db-primitive`). Branch `tixim-integration`,
-forked from upstream `v0.19.0` and kept in sync via periodic merges
-(currently synced through `v0.20.26`). Fork-local deltas on top of upstream:
+dependency (spec `064-guardian-db-primitive`). Branch `integration` is woven
+with [git-loom](https://narnaud.github.io/git-loom/) from feature branches
+based on upstream `main`; see [`TIXIM-BASELINE.md`](TIXIM-BASELINE.md#branches).
+Fork-only deltas (branch `tixim/baseline`):
 
 - **MSRV**: `rust-version` lowered `1.97.0` → `1.93`. Validated: full
   `cargo check` and the complete test suite (857/857 passed, 5 expected

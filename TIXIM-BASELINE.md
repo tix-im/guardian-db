@@ -59,3 +59,38 @@ Recorded on the same toolchain after the dependency-hygiene commit
   enables). A plain lockfile grep therefore false-positives; assert on the
   resolved graph (`cargo tree -e normal -i openssl-sys` failing to match, or
   a `cargo metadata` check for the built feature set) instead.
+
+## Branches
+
+`integration` tracks `origin/main` (upstream) and holds no commits of its own,
+only merges of the branches below. Change a feature with
+`git loom commit -b <branch>`, and move onto new upstream commits with
+`git loom update`.
+
+Stacked branches form a straight line and only the top one is merged into
+`integration`. Do not fork two branches off the same feature branch: git-loom
+would replay the shared commits twice.
+
+| Branch | Based on | Upstream? |
+|---|---|---|
+| `fix/clean-shutdown` | `main` | yes |
+| `fix/prefix-free-keys` | `fix/clean-shutdown` | yes |
+| `fix/guardian-acl-persistence` | `fix/prefix-free-keys` | yes |
+| `feat/fts-index` (RFC 0006 + generated columns) | `fix/guardian-acl-persistence` | yes |
+| `feat/graph-vector-stores` | `feat/fts-index` | yes |
+| `feat/signed-entries` | `main` | yes, after `fix/guardian-acl-persistence` |
+| `fix/client-config-discovery` | `main` | yes |
+| `fix/hnsw-deadlock` | `main` | yes |
+| `test/iroh-cache-stats` | `main` | yes |
+| `feat/benchmarks` | `main` | yes |
+| `tixim/benchmarks` | `feat/benchmarks` | fork-only; builds only in `integration` |
+| `tixim/baseline` | `main` | fork-only |
+
+Once per clone, so that changelog entries and repeated conflicts resolve
+themselves:
+
+```sh
+git config rerere.enabled true
+git config rerere.autoupdate true
+echo 'CHANGELOG.md merge=union' >> "$(git rev-parse --git-path info/attributes)"
+```
