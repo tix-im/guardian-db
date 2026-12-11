@@ -70,6 +70,19 @@ async fn key_values_survive_writes_to_a_prefix_key() {
     assert_eq!(reloaded(kv.as_ref()).await, KEYS[1..]);
 }
 
+#[tokio::test]
+async fn vectors_survive_writes_to_a_prefix_key() {
+    let node = TestNode::new("prefix_vec").await.unwrap();
+    let vs = node.db.vector("prefix-vec", None).await.unwrap();
+    for k in KEYS {
+        vs.put(k, b"1".to_vec()).await.unwrap();
+    }
+    vs.put("a", b"2".to_vec()).await.unwrap();
+    assert_eq!(reloaded(vs.as_ref()).await, KEYS);
+    vs.delete("a").await.unwrap();
+    assert_eq!(reloaded(vs.as_ref()).await, KEYS[1..]);
+}
+
 /// A namespace written by GuardianDB ≤ 0.20.26 holds bare keys: they stay
 /// readable, and updating or deleting one leaves its neighbours alone.
 #[tokio::test]

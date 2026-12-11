@@ -14,7 +14,7 @@ use crate::traits::{
     NewStoreOptions, Store, StoreIndex, TracerWrapper, VectorStore, VectorStoreDelta,
 };
 use bytes::Bytes;
-use iroh_docs::{AuthorId, Capability, api::Doc, store::Query};
+use iroh_docs::{AuthorId, Capability, api::Doc};
 use opentelemetry::trace::{TracerProvider, noop::NoopTracerProvider};
 use parking_lot::RwLock;
 use std::collections::HashMap;
@@ -160,9 +160,7 @@ async fn refresh_vector_index(
     index: &Arc<VectorIndex>,
     delta_tx: Option<&broadcast::Sender<VectorStoreDelta>>,
 ) -> Result<usize> {
-    let entries = docs
-        .get_many(doc, Query::single_latest_per_key().build())
-        .await?;
+    let entries = docs.live_records(doc).await?;
 
     // Snapshot the previous state so we can diff and emit deltas.
     let previous = if delta_tx.is_some() {
@@ -172,14 +170,7 @@ async fn refresh_vector_index(
     };
 
     let mut rebuilt: HashMap<String, Vec<u8>> = HashMap::new();
-    for entry in &entries {
-        let key = String::from_utf8_lossy(entry.key()).to_string();
-
-        // Entries with content_len == 0 are deletion markers.
-        if entry.content_len() == 0 {
-            continue;
-        }
-
+    for (key, entry) in entries {
         // Read the content bytes via the blob store using the content_hash.
         let hash_str = entry.content_hash().to_hex();
         match client.cat_bytes(&hash_str).await {
@@ -370,7 +361,7 @@ impl Store for GuardianDBVectorStore {
         self.access_controller.as_ref()
     }
 
-    /// Translates an Operation into iroh-docs operations (set_bytes/del).
+    /// Translates an Operation into iroh-docs operations (put_record/delete_record).
     /// Returns a synthetic Entry for compatibility with the Store trait.
     async fn add_operation(
         &self,
@@ -385,10 +376,10 @@ impl Store for GuardianDBVectorStore {
             "PUT" => {
                 let stored = self.encode_value(&key, op.value().to_vec())?;
                 self.docs
-                    .set_bytes(
+                    .put_record(
                         &self.doc_handle,
                         self.author_id,
-                        Bytes::from(key.clone().into_bytes()),
+                        &key,
                         Bytes::from(stored.clone()),
                     )
                     .await?;
@@ -398,11 +389,7 @@ impl Store for GuardianDBVectorStore {
             }
             "DEL" => {
                 self.docs
-                    .del(
-                        &self.doc_handle,
-                        self.author_id,
-                        Bytes::from(key.clone().into_bytes()),
-                    )
+                    .delete_record(&self.doc_handle, self.author_id, &key)
                     .await?;
 
                 self.index.remove(&key);
@@ -684,10 +671,10 @@ impl GuardianDBVectorStore {
         let stored = self.encode_value(key, value.clone())?;
 
         self.docs
-            .set_bytes(
+            .put_record(
                 &self.doc_handle,
                 self.author_id,
-                Bytes::from(key.as_bytes().to_vec()),
+                key,
                 Bytes::from(stored.clone()),
             )
             .await
@@ -720,13 +707,8 @@ impl GuardianDBVectorStore {
             return Err(GuardianError::Store(format!("Key '{}' not found", key)));
         }
 
-        let deleted = self
-            .docs
-            .del(
-                &self.doc_handle,
-                self.author_id,
-                Bytes::from(key.as_bytes().to_vec()),
-            )
+        self.docs
+            .delete_record(&self.doc_handle, self.author_id, key)
             .await
             .map_err(|e| {
                 GuardianError::Store(format!("Error deleting id '{}' in iroh-docs: {}", key, e))
@@ -735,10 +717,7 @@ impl GuardianDBVectorStore {
         self.index.remove(key);
         self.emit_delta(key, true);
 
-        debug!(
-            "DEL id='{}' ({} entries removed) via iroh-docs",
-            key, deleted
-        );
+        debug!("DEL id='{}' via iroh-docs", key);
 
         Ok(Operation::new(
             Some(key.to_string()),
