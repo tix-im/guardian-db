@@ -64,6 +64,9 @@ pub enum Command {
     Criterion(crate::criterion::CriterionCommand),
     /// Convert criterion and gungraun output directories into an envelope.
     Collect(crate::criterion::CollectArgs),
+    /// Replication benchmarks over several nodes.
+    #[command(subcommand)]
+    P2p(crate::p2p::P2pCommand),
     /// Union several envelopes (metadata from the first).
     Merge(crate::merge::MergeArgs),
     /// Compare two envelopes and fail on regressions.

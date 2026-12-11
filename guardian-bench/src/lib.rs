@@ -8,6 +8,8 @@
 //!
 //! ```bash
 //! cargo run -p guardian-bench --release -- workload kv --mix a --clients 1,4,16 --out kv.json
+//! cargo run -p guardian-bench --release -- p2p local --store eventlog --nodes 3 \
+//!     --topology mesh --scenario propagation --out p2p.json
 //! cargo run -p guardian-bench --release -- compare old.json new.json
 //! ```
 
@@ -21,6 +23,7 @@ pub mod criterion;
 pub mod envelope;
 pub mod hist;
 pub mod merge;
+pub mod p2p;
 pub mod report;
 pub mod resources;
 pub mod sysinfo;
@@ -146,6 +149,11 @@ pub fn run(cli: Cli, command: Vec<String>) -> Result<u8> {
         Command::Workload(args) => workload::run(&context, args)?,
         Command::Criterion(command) => criterion::run(&context, command)?,
         Command::Collect(args) => criterion::collect(&context, args)?,
+        Command::P2p(command) => match p2p::run(&context, command)? {
+            Some(outcome) => outcome,
+            // `serve` produces no results of its own.
+            None => return Ok(0),
+        },
         Command::Merge(args) => merge::run(args)?,
         Command::Compare(args) => return compare::run(args),
         Command::Report(args) => {

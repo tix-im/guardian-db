@@ -3,7 +3,8 @@
 use guardian_bench::envelope::Envelope;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// A scratch directory that doubles as data root, with the binary set up to use it.
@@ -195,6 +196,176 @@ fn missing_feature_is_explained() {
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("without the cargo feature"), "{stderr}");
+}
+
+#[test]
+fn p2p_local_propagation() {
+    let bench = Bench::new();
+    let envelope = bench.assert_ok(
+        &[
+            &["p2p", "local", "--store", "eventlog", "--nodes", "2"][..],
+            &["--topology", "mesh", "--scenario", "propagation"],
+            &["--count", "5"],
+        ]
+        .concat(),
+    );
+    let name = "p2p/eventlog/propagation/2nodes";
+    assert_eq!(names(&envelope), [name]);
+    assert_eq!(value(&envelope, name, "loss"), 0.0);
+    assert!(value(&envelope, name, "latency-p50") > 0.0);
+    let details = &envelope.details[name];
+    assert_eq!(details["detection"], "event");
+    assert_eq!(details["readers"][0]["latency"]["count"], 5);
+    assert_eq!(details["clock"]["shared"], true);
+}
+
+#[test]
+fn p2p_local_rejects_partition() {
+    let args = ["p2p", "local", "--store", "kv", "--scenario", "partition"];
+    let output = Bench::new().run(&args);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--partition-cmd"), "{stderr}");
+}
+
+/// A `p2p serve` process, killed if a test fails before stopping it.
+struct Served {
+    child: Child,
+    ready: Value,
+}
+
+impl Served {
+    fn start(bench: &Bench, index: usize) -> Self {
+        let ready_file = bench.path(&format!("ready-{index}.json"));
+        // Ephemeral ports: the ready file tells which ones were picked.
+        let child = bench
+            .command()
+            .args(["p2p", "serve", "--port", "0", "--control", "127.0.0.1:0"])
+            .arg("--ready-file")
+            .arg(&ready_file)
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn p2p serve");
+        let mut served = Self {
+            child,
+            ready: Value::Null,
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !ready_file.exists() {
+            assert!(
+                served.child.try_wait().unwrap().is_none(),
+                "p2p serve exited before it was ready"
+            );
+            assert!(Instant::now() < deadline, "p2p serve did not become ready");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Renamed into place, so it is complete as soon as it exists.
+        served.ready = serde_json::from_slice(&std::fs::read(&ready_file).unwrap()).unwrap();
+        served
+    }
+
+    fn control(&self) -> &str {
+        self.ready["control"].as_str().unwrap()
+    }
+
+    fn wait(&mut self) -> Option<i32> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status.code();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("p2p serve did not exit");
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn p2p_serve_and_drive() {
+    let bench = Bench::new();
+    let mut peers = [Served::start(&bench, 0), Served::start(&bench, 1)];
+    assert_eq!(peers[0].ready["pid"], peers[0].child.id());
+    assert!(peers[0].ready["node_id"].is_string());
+    let addr = peers[0].ready["addrs"][0].as_str().unwrap();
+    assert!(addr.starts_with("127.0.0.1:"), "{addr}");
+
+    let controls = format!("{},{}", peers[0].control(), peers[1].control());
+    let drive = ["p2p", "drive", "--peers", &controls];
+
+    let envelope = bench.assert_ok(
+        &[
+            &drive[..],
+            &["--store", "eventlog", "--scenario", "propagation"],
+            &["--count", "10", "--writer", "1"],
+        ]
+        .concat(),
+    );
+    let name = "p2p/eventlog/propagation/2nodes";
+    assert_eq!(value(&envelope, name, "loss"), 0.0);
+    let details = &envelope.details[name];
+    assert_eq!(details["readers"][0]["peer"], 0);
+    assert_eq!(details["clock"]["shared"], false);
+    assert!(details["rtt_min_ns"].as_u64().unwrap() > 0);
+    assert!(details["uncertainty_ns"].as_f64().unwrap() > 0.0);
+
+    // The same peers again, through the partition code path, with commands that leave
+    // marks instead of cutting anything.
+    let marks = bench.path("marks");
+    let mark = |text: &str| format!("echo {text} >> '{}'", marks.display());
+    let (cut, heal) = (mark("cut"), mark("heal"));
+    let envelope = bench.assert_ok(
+        &[
+            &drive[..],
+            &["--store", "eventlog", "--scenario", "partition"],
+            &["--partition-cmd", &cut, "--heal-cmd", &heal],
+            &["--partition-secs", "1", "--rate", "5", "--shutdown-peers"],
+        ]
+        .concat(),
+    );
+    let name = "p2p/eventlog/partition/2nodes";
+    assert_eq!(value(&envelope, name, "loss"), 0.0);
+    assert!(value(&envelope, name, "convergence-time") >= 0.0);
+    assert_eq!(std::fs::read_to_string(&marks).unwrap(), "cut\nheal\n");
+
+    for peer in &mut peers {
+        assert_eq!(peer.wait(), Some(0));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn p2p_serve_stops_on_sigterm() {
+    let bench = Bench::new();
+    let mut peer = Served::start(&bench, 0);
+    let kill = format!("kill -TERM {}", peer.child.id());
+    let killed = Command::new("sh").args(["-c", &kill]).status();
+    assert!(killed.unwrap().success());
+    assert_eq!(peer.wait(), Some(0));
+    assert_eq!(std::fs::read_dir(bench.data()).unwrap().count(), 0);
+}
+
+#[test]
+fn drive_failure_still_writes_the_envelope() {
+    let bench = Bench::new();
+    // Port 1 is reserved, so nothing listens there.
+    let peers = "127.0.0.1:1,127.0.0.2:1";
+    let (code, envelope, stderr) = bench.measure(
+        &[
+            &["p2p", "drive", "--peers", peers][..],
+            &["--store", "kv", "--scenario", "convergence"],
+        ]
+        .concat(),
+    );
+    assert_eq!(code, 2);
+    assert!(stderr.contains("cannot connect"), "{stderr}");
+    assert!(envelope.details["p2p/kv/convergence/2nodes"]["error"].is_string());
 }
 
 /// Stands in for a criterion bench executable.
