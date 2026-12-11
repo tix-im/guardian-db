@@ -1207,3 +1207,122 @@ async fn test_remove_nonexistent_pin() {
     // Não deve causar panic
     let _ = result;
 }
+
+// ╔════════════════════════════════════════════════════════════════════════════════╗
+// ║                 ENDPOINT CONFIGURATION (port / discovery flags)                ║
+// ╚════════════════════════════════════════════════════════════════════════════════╝
+
+/// Sockets the backend's endpoint is bound to.
+async fn bound_sockets(backend: &IrohBackend) -> Vec<std::net::SocketAddr> {
+    let endpoint = backend.get_endpoint().await.expect("endpoint");
+    let endpoint = endpoint.read().await;
+    endpoint
+        .as_ref()
+        .expect("endpoint initialised")
+        .bound_sockets()
+}
+
+/// A UDP port that was free a moment ago.
+fn free_udp_port() -> u16 {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .expect("bind probe socket")
+        .local_addr()
+        .expect("probe addr")
+        .port()
+}
+
+#[tokio::test]
+async fn test_discovery_disabled_means_no_relay() {
+    // `testing()` turns n0 discovery and mDNS off: the endpoint must not have (or
+    // advertise) a relay, so it never talks to n0.computer.
+    let (backend, _temp_dir) = create_test_backend().await;
+
+    assert!(
+        backend.relay_status().await.is_empty(),
+        "a node without n0 discovery must not have a home relay"
+    );
+
+    let endpoint = backend.get_endpoint().await.expect("endpoint");
+    let endpoint = endpoint.read().await;
+    let addr = endpoint.as_ref().expect("endpoint initialised").addr();
+    assert!(
+        addr.addrs
+            .iter()
+            .all(|a| matches!(a, iroh::TransportAddr::Ip(_))),
+        "a node without n0 discovery must only advertise IP addresses, got {:?}",
+        addr.addrs
+    );
+}
+
+#[tokio::test]
+async fn test_configured_port_is_bound() {
+    let (mut client_config, _temp_dir) = create_test_config().await;
+    let port = free_udp_port();
+    client_config.port = port;
+
+    let backend = IrohBackend::new(&client_config)
+        .await
+        .expect("backend with fixed port");
+
+    let sockets = bound_sockets(&backend).await;
+    assert!(
+        sockets.iter().any(|s| s.is_ipv4() && s.port() == port),
+        "expected an IPv4 socket on port {port}, got {sockets:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_occupied_port_falls_back_to_ephemeral() {
+    // Keep the port busy for the lifetime of the test.
+    let holder = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind holder socket");
+    let port = holder.local_addr().expect("holder addr").port();
+
+    let (mut client_config, _temp_dir) = create_test_config().await;
+    client_config.port = port;
+
+    let backend = IrohBackend::new(&client_config)
+        .await
+        .expect("a busy fixed port must not prevent the node from starting");
+
+    let sockets = bound_sockets(&backend).await;
+    assert!(!sockets.is_empty(), "the endpoint must still be bound");
+    assert!(
+        !sockets.iter().any(|s| s.is_ipv4() && s.port() == port),
+        "the busy port {port} must not be reported as bound: {sockets:?}"
+    );
+    drop(holder);
+}
+
+#[tokio::test]
+async fn test_hermetic_nodes_connect_over_loopback() {
+    use crate::p2p::network::client::IrohClient;
+
+    // Two nodes without relay, DNS or mDNS can still reach each other when given an
+    // explicit, directly dialable address.
+    let (config_a, _dir_a) = create_test_config().await;
+    let (config_b, _dir_b) = create_test_config().await;
+    let a = IrohClient::new(config_a).await.expect("node a");
+    let b = IrohClient::new(config_b).await.expect("node b");
+
+    let b_addrs = bound_sockets(b.backend())
+        .await
+        .into_iter()
+        .map(|mut socket| {
+            if socket.ip().is_unspecified() {
+                socket.set_ip(if socket.is_ipv4() {
+                    std::net::Ipv4Addr::LOCALHOST.into()
+                } else {
+                    std::net::Ipv6Addr::LOCALHOST.into()
+                });
+            }
+            iroh::TransportAddr::Ip(socket)
+        });
+    a.add_node_addr(iroh::EndpointAddr::from_parts(b.node_id(), b_addrs))
+        .await
+        .expect("register b's address");
+
+    tokio::time::timeout(Duration::from_secs(20), a.connect_gossip(b.node_id()))
+        .await
+        .expect("connect must not hang without discovery")
+        .expect("direct loopback connection");
+}

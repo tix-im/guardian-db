@@ -82,7 +82,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match data_path {
         Some(path) => {
             // Persistent, Iroh-backed GuardianDB node.
-            let client = IrohClient::new(ClientConfig::development().with_data_path(&path)).await?;
+            // `development()` disables n0 relay/discovery; this server is meant to be
+            // reachable by remote peers, so keep it on explicitly.
+            let mut client_config = ClientConfig::development().with_data_path(&path);
+            client_config.enable_discovery_n0 = true;
+            let client = IrohClient::new(client_config).await?;
             let node_id = client.id().await?.id;
             let db = GuardianDB::new(
                 client,

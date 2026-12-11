@@ -32,26 +32,16 @@ async fn test_two_nodes_basic_replication() {
     // ETAPA 1: PREPARAR ENDEREÇOS E CONEXÕES DE REDE
     tracing::info!("Preparing network addresses...");
 
-    // Obter informação de endereço de cada nó
-    use iroh::{EndpointAddr as NodeAddr, TransportAddr};
-    use std::net::SocketAddr;
-
-    let node1_info = node1.iroh.id().await.expect("Failed to get node1 info");
-    let node2_info = node2.iroh.id().await.expect("Failed to get node2 info");
-
-    let node1_addrs: Vec<SocketAddr> = node1_info
-        .addresses
-        .iter()
-        .filter_map(|addr| addr.parse().ok())
-        .collect();
-    let node2_addrs: Vec<SocketAddr> = node2_info
-        .addresses
-        .iter()
-        .filter_map(|addr| addr.parse().ok())
-        .collect();
-
-    let node1_addr = NodeAddr::from_parts(peer1_id, node1_addrs.into_iter().map(TransportAddr::Ip));
-    let node2_addr = NodeAddr::from_parts(peer2_id, node2_addrs.into_iter().map(TransportAddr::Ip));
+    // Obter informação de endereço de cada nó (endereços diretamente discáveis:
+    // os nós de teste rodam sem relay nem discovery)
+    let node1_addr = node1
+        .get_node_addr()
+        .await
+        .expect("Failed to get node1 addr");
+    let node2_addr = node2
+        .get_node_addr()
+        .await
+        .expect("Failed to get node2 addr");
 
     // Adicionar NodeAddr aos endpoints
     node1

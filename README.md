@@ -128,8 +128,14 @@ even as total data grows. BLAKE3 + QUIC keep hashing and transport fast.
 
 **Discovery & connectivity** (in `ClientConfig`):
 - `enable_discovery_mdns`: find peers on the same LAN automatically.
-- `enable_discovery_n0`: global discovery via Pkarr/DNS (n0.computer), for peers across
-  the internet.
+- `enable_discovery_n0`: global discovery via Pkarr/DNS (n0.computer) **and** the n0 relay
+  servers, for peers across the internet. With it off the node has no relay and no global
+  lookup: it only reaches peers on the LAN (mDNS) or peers it is given an address for.
+- `port`: a fixed UDP port for the endpoint (`0` = ephemeral). If the port is busy the node
+  logs a warning and falls back to an ephemeral one instead of failing to start.
+- With both discovery flags off (`ClientConfig::testing()` / `offline()`) the node is
+  hermetic: no relay, no DNS, no mDNS, no gateway port mapping. Peers must be registered
+  explicitly with `client.add_node_addr(addr)`.
 - `known_peers` / `config.add_known_peer(node_id)`: bootstrap against specific nodes.
 - `db.connect_to_peer(node_id).await?`: force a direct connection and sync with one peer.
 
@@ -754,10 +760,10 @@ gossip together:
 
 | Preset | Discovery | Storage | Use for |
 |--------|-----------|---------|---------|
-| `IrohClient::development()` | mDNS only | persistent, GC off | local dev |
-| `IrohClient::production()` | mDNS + n0 (global) | 1 GB cache, GC on | deployments |
-| `IrohClient::new(ClientConfig::testing())` | none | in-memory | tests |
-| `IrohClient::new(ClientConfig::offline())` | none | persistent | no networking |
+| `IrohClient::development()` | mDNS only (no relay) | persistent, GC off | local dev |
+| `IrohClient::production()` | mDNS + n0 (global, relayed), port 4001 | 1 GB cache, GC on | deployments |
+| `IrohClient::new(ClientConfig::testing())` | none (set `data_store_path`) | persistent, small limits | tests |
+| `IrohClient::new(ClientConfig::offline())` | none | persistent | explicit peers only |
 
 For full control, build a `ClientConfig` and pass it to `IrohClient::new`:
 
