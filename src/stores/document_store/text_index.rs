@@ -937,7 +937,9 @@ mod tests {
         assert_eq!(me.stats("articles").unwrap().engine.delta_entries, 1);
 
         // No new writes: only a later debounce interval can commit this delta.
-        tokio::time::timeout(Duration::from_secs(10), async {
+        // The commit queues behind every other index's commits on the shared
+        // committer thread, which took up to 18 s in a loaded full test run.
+        tokio::time::timeout(Duration::from_secs(120), async {
             loop {
                 let stats = me.stats("articles").unwrap().engine;
                 if stats.delta_entries == 0 && stats.committed_docs == 1 {
