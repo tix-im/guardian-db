@@ -1,0 +1,268 @@
+name: GuardianDB Benchmarks
+
+# Three jobs, by how trustworthy their numbers are on shared runners:
+#
+# - smoke    (every PR/push): every benchmark compiles, lints, and runs once in the
+#            smoke profile; the guardian-bench driver runs a tiny workload and a
+#            two-node replication scenario. No timing is asserted.
+# - icount   (PRs): instruction counts under Valgrind (gungraun) for the CPU-only
+#            paths, compared between the PR base and head. Instruction counts do not
+#            depend on how busy the runner is, so this is the only job that gates.
+# - full     (weekly / manual): the whole suite in the default profile, results
+#            uploaded as JSON (Bencher Metric Format inside a guardian-bench/v1
+#            envelope). Wall-clock numbers from shared runners are informational.
+#
+# See docs/BENCHMARKS.md.
+
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - src/**
+      - benches/**
+      - guardian-bench/**
+      - guardian-db-derive/**
+      - .github/workflows/benchmarks.yml
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - src/**
+      - benches/**
+      - guardian-bench/**
+      - guardian-db-derive/**
+      - .github/workflows/benchmarks.yml
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Benchmark profile for the full run.
+        required: false
+        default: default
+        type: choice
+        options: [smoke, default, full]
+      filter:
+        description: Optional regex passed to every criterion bench (e.g. "store/kv").
+        required: false
+        default: ''
+        type: string
+  schedule:
+    - cron: '0 6 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: '1'
+  # Features whose benches are part of the suite. Excludes the ONNX/LLM features
+  # (they download models at build time) and the TUI.
+  BENCH_FEATURES: odm sql pgwire supabase compute vector-index encryption
+  GB_FEATURES: sql pgwire
+  GUNGRAUN_VERSION: 0.20.0
+
+jobs:
+  smoke:
+    name: Build, lint and smoke-run every benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (criterion benches)
+        run: cargo clippy --benches --features "$BENCH_FEATURES" -- -D warnings
+
+      - name: Clippy (guardian-bench)
+        run: cargo clippy -p guardian-bench --all-targets --features "$GB_FEATURES" -- -D warnings
+
+      - name: Run every criterion bench once (smoke profile)
+        # Without `--bench` on the command line the benches select the smoke
+        # profile themselves and criterion runs each routine a single time.
+        # RUST_TEST_THREADS instead of `--test-threads`: criterion rejects unknown
+        # CLI arguments.
+        # Bounded: hnsw_rs' parallel insert can deadlock (vector_index_benchmarks),
+        # and a hang should fail here rather than run into the job timeout.
+        timeout-minutes: 60
+        run: RUST_TEST_THREADS=1 cargo test --benches --features "$BENCH_FEATURES"
+
+      - name: guardian-bench tests
+        run: cargo test -p guardian-bench --features "$GB_FEATURES"
+
+      - name: guardian-bench smoke workloads
+        run: |
+          set -euo pipefail
+          cargo build -p guardian-bench --release --features "$GB_FEATURES"
+          gb=target/release/guardian-bench
+          out=target/bench-results
+          mkdir -p "$out"
+          export GUARDIANDB_BENCH_GIT_REV="$GITHUB_SHA"
+          "$gb" --profile smoke --out "$out/noop.json" workload noop
+          "$gb" --profile smoke --out "$out/kv.json" workload kv --mix a
+          "$gb" --profile smoke --out "$out/eventlog.json" workload eventlog --mix d
+          "$gb" --profile smoke --out "$out/sql.json" workload sql --mix b
+          "$gb" --profile smoke --out "$out/p2p.json" \
+            p2p local --store eventlog --nodes 2 --topology mesh --scenario propagation
+          "$gb" --out "$out/smoke.json" merge "$out"/noop.json "$out"/kv.json \
+            "$out"/eventlog.json "$out"/sql.json "$out"/p2p.json
+          # A result compared with itself must never be a regression.
+          "$gb" compare "$out/smoke.json" "$out/smoke.json"
+          "$gb" report "$out/smoke.json" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: bench-smoke
+          path: target/bench-results/*.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  icount:
+    name: Instruction-count regression gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    if: github.event_name == 'pull_request'
+    env:
+      # `guardian-bench collect` reads the summary files, which are off by default.
+      GUNGRAUN_SAVE_SUMMARY: json
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Install Valgrind and the gungraun runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y valgrind
+          # The runner must match the gungraun crate version exactly.
+          cargo install gungraun-runner --version "$GUNGRAUN_VERSION" --locked
+
+      - name: Instruction counts on the PR head
+        run: |
+          set -euo pipefail
+          export GUARDIANDB_BENCH_GIT_REV="${{ github.event.pull_request.head.sha }}"
+          cargo bench -p guardian-bench --features "callgrind sql" --bench 'cg_*'
+          cargo run -p guardian-bench --release -- --label head --out target/icount/head.json \
+            collect --callgrind-home target/gungraun
+
+      - name: Instruction counts on the PR base
+        id: base
+        run: |
+          set -euo pipefail
+          base="${{ github.event.pull_request.base.sha }}"
+          git worktree add ../base "$base"
+          if [ ! -d ../base/guardian-bench/benches ]; then
+            echo "Base has no callgrind benchmarks yet; nothing to compare against."
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          (
+            cd ../base
+            export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target/base"
+            export GUARDIANDB_BENCH_GIT_REV="$base"
+            cargo bench -p guardian-bench --features "callgrind sql" --bench 'cg_*'
+          )
+          cargo run -p guardian-bench --release -- --label base --out target/icount/base.json \
+            collect --callgrind-home target/base/gungraun
+          echo "available=true" >> "$GITHUB_OUTPUT"
+
+      - name: Compare
+        if: steps.base.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          gb="cargo run -q -p guardian-bench --release --"
+          $gb compare target/icount/base.json target/icount/head.json \
+            --threshold "instructions=2%,estimated-cycles=3%,alloc-bytes=5%,alloc-count=5%" \
+            --fail-on none --format markdown >> "$GITHUB_STEP_SUMMARY"
+          $gb compare target/icount/base.json target/icount/head.json \
+            --threshold "instructions=2%,estimated-cycles=3%,alloc-bytes=5%,alloc-count=5%"
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: bench-icount
+          path: target/icount/*.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  full:
+    name: Full benchmark run
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    env:
+      GUARDIANDB_BENCH_PROFILE: ${{ inputs.profile || 'default' }}
+      FILTER: ${{ inputs.filter }}
+      # Line tables make the binaries usable with perf/samply without changing codegen.
+      CARGO_PROFILE_BENCH_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Build
+        run: |
+          cargo bench --no-run --features "$BENCH_FEATURES"
+          cargo build -p guardian-bench --release --features "$GB_FEATURES"
+
+      - name: Criterion benches
+        timeout-minutes: 180
+        run: |
+          set -euo pipefail
+          export CRITERION_HOME="$PWD/target/criterion-run"
+          export GUARDIANDB_BENCH_GIT_REV="$GITHUB_SHA"
+          cargo bench --features "$BENCH_FEATURES" -- --noplot ${FILTER:+"$FILTER"}
+          target/release/guardian-bench --label "ci-${GITHUB_RUN_ID}" \
+            --out target/bench-results/criterion.json collect --criterion-home "$CRITERION_HOME"
+
+      - name: Workloads
+        run: |
+          set -euo pipefail
+          gb=target/release/guardian-bench
+          out=target/bench-results
+          export GUARDIANDB_BENCH_GIT_REV="$GITHUB_SHA"
+          for kind in noop kv document eventlog sql sql-replicated pgwire; do
+            "$gb" --out "$out/workload-$kind.json" workload "$kind" --mix a --clients 1,4
+          done
+          for scenario in propagation convergence late-join; do
+            "$gb" --out "$out/p2p-eventlog-$scenario.json" \
+              p2p local --store eventlog --nodes 3 --topology mesh --scenario "$scenario"
+          done
+          "$gb" --out "$out/p2p-kv-propagation.json" \
+            p2p local --store kv --nodes 2 --topology mesh --scenario propagation
+          "$gb" --out "$out/all.json" merge "$out"/criterion.json "$out"/workload-*.json "$out"/p2p-*.json
+          "$gb" report "$out/all.json" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: bench-full-${{ github.run_id }}
+          path: target/bench-results/*.json
+          if-no-files-found: ignore
+          retention-days: 90
