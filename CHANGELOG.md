@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **`IrohClient::shutdown` did nothing**, so writes made in the last moments before a clean shutdown could be lost. It now shuts the backend down, which commits pending writes and releases the node's files.
+
 ## [0.20.26] - 2026-07-31
 
 ### Added
