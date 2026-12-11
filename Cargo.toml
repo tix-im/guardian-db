@@ -394,6 +394,31 @@ harness = false
 name = "p2p_benchmarks"
 harness = false
 
+[[bench]]
+name = "sql_benchmarks"
+harness = false
+required-features = ["sql"]
+
+[[bench]]
+name = "pgwire_benchmarks"
+harness = false
+required-features = ["pgwire"]
+
+[[bench]]
+name = "supabase_benchmarks"
+harness = false
+required-features = ["supabase"]
+
+[[bench]]
+name = "vector_index_benchmarks"
+harness = false
+required-features = ["vector-index"]
+
+[[bench]]
+name = "compute_benchmarks"
+harness = false
+required-features = ["compute"]
+
 [workspace]
 members = [
     "guardian-db-derive",
