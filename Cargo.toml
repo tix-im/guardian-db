@@ -419,6 +419,15 @@ name = "compute_benchmarks"
 harness = false
 required-features = ["compute"]
 
+# Fork-only benchmarks (APIs not in upstream wmaslonek/guardian-db).
+[[bench]]
+name = "fork_entry_signing_benchmarks"
+harness = false
+
+[[bench]]
+name = "fork_graph_vector_benchmarks"
+harness = false
+
 [workspace]
 members = [
     "guardian-db-derive",
