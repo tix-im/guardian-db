@@ -4,6 +4,8 @@ mod tests {
     use crate::log::LogOptions;
     use crate::log::entry::Entry;
     use crate::log::entry::EntryOrHash;
+    use crate::log::entry::EntryVerifyError;
+    use crate::log::entry::VerificationPolicy;
     use crate::log::identity::DefaultIdentificator;
     use crate::log::identity::Identificator;
     use crate::log::identity::Identity;
@@ -11,6 +13,7 @@ mod tests {
     use crate::log::lamport_clock::LamportClock;
     use crate::p2p::network::client::IrohClient;
     use crate::p2p::network::config::ClientConfig;
+    use ed25519_dalek::{Signer, SigningKey};
     use iroh_blobs::Hash;
     use std::sync::Arc;
 
@@ -39,39 +42,228 @@ mod tests {
         )
     }
 
-    fn identity1() -> Identity {
-        Identity::new(
-            "userA",
-            "public",
-            Signatures::new("id_signature", "public_signature"),
+    fn identity1() -> (Identity, SigningKey) {
+        signed_identity(21)
+    }
+
+    fn identity2() -> (Identity, SigningKey) {
+        signed_identity(22)
+    }
+
+    fn identity3() -> (Identity, SigningKey) {
+        signed_identity(23)
+    }
+
+    fn signed_identity(seed: u8) -> (Identity, SigningKey) {
+        let mut secret = [0u8; 32];
+        secret[0] = seed;
+        let signer = SigningKey::from_bytes(&secret);
+        let pub_key = hex::encode(signer.verifying_key().to_bytes());
+        (
+            Identity::new(&pub_key, &pub_key, Signatures::new("", "")),
+            signer,
         )
     }
 
-    fn identity2() -> Identity {
-        Identity::new(
-            "userB",
-            "public",
-            Signatures::new("id_signature", "public_signature"),
-        )
-    }
-
-    fn identity3() -> Identity {
-        Identity::new(
-            "userC",
-            "public",
-            Signatures::new("id_signature", "public_signature"),
-        )
+    async fn sign_and_hash(client: &IrohClient, entry: &mut Entry, signer: &SigningKey) {
+        entry.sig = Some(
+            signer
+                .sign(&entry.signing_bytes().unwrap())
+                .to_bytes()
+                .to_vec(),
+        );
+        let hash = Entry::hash_entry(client, entry).await.unwrap();
+        entry.set_hash(&hash);
     }
 
     #[tokio::test]
     async fn set_id() {
-        let log = Log::new(client().await, identity1(), LogOptions::new().id("ABC"));
+        let (identity, _) = identity1();
+        let log = Log::new(client().await, identity, LogOptions::new().id("ABC"));
         assert_eq!(log.id(), "ABC");
     }
 
     #[tokio::test]
+    async fn unsigned_signed_version_entry_is_rejected() {
+        let client = client().await;
+        let (identity, _signer) = signed_identity(1);
+        let mut log = Log::new(
+            client.clone(),
+            identity.clone(),
+            LogOptions::new().id("signed"),
+        );
+        let mut entry = Entry::new(identity, "signed", b"entry", &[], None);
+        let hash = Entry::hash_entry(&client, &entry).await.unwrap();
+        entry.set_hash(&hash);
+
+        assert!(!log.add_entry(entry));
+        assert!(log.is_empty());
+    }
+
+    #[tokio::test]
+    async fn forged_author_entry_is_rejected() {
+        let client = client().await;
+        let (claimed_identity, _claimed_signer) = signed_identity(2);
+        let (_actual_identity, actual_signer) = signed_identity(3);
+        let mut log = Log::new(
+            client.clone(),
+            claimed_identity.clone(),
+            LogOptions::new().id("signed"),
+        );
+        let mut entry = Entry::new(claimed_identity, "signed", b"entry", &[], None);
+        sign_and_hash(&client, &mut entry, &actual_signer).await;
+
+        assert!(!log.add_entry(entry));
+        assert!(log.is_empty());
+    }
+
+    #[tokio::test]
+    async fn downgraded_unsigned_entry_is_rejected_under_require_signed() {
+        // Regression for the version-downgrade forgery path: a peer sets v = 1
+        // and omits the signature to claim any identity. Under RequireSigned
+        // (tixim's default, driven by the `entry-signing` feature) ingest must
+        // reject it rather than short-circuit to Ok on the legacy version.
+        let client = client().await;
+        let (victim_identity, _victim_signer) = signed_identity(6);
+        let mut log = Log::new(
+            client.clone(),
+            victim_identity.clone(),
+            LogOptions::new().id("signed"),
+        );
+
+        let mut entry = Entry::new(victim_identity, "signed", b"forged", &[], None);
+        entry.v = 1;
+        entry.sig = None;
+        let hash = Entry::hash_entry(&client, &entry).await.unwrap();
+        entry.set_hash(&hash);
+
+        // Explicit policy: the legacy version must fail closed when signed
+        // entries are required, but remain accepted for upstream compat.
+        assert_eq!(
+            entry.verify_with_policy(VerificationPolicy::RequireSigned),
+            Err(EntryVerifyError::MissingSignature)
+        );
+        assert!(
+            entry
+                .verify_with_policy(VerificationPolicy::AllowLegacyUnsigned)
+                .is_ok()
+        );
+
+        // And the ingest boundary (which uses the feature-gated default) drops it.
+        assert!(!log.add_entry(entry));
+        assert!(log.is_empty());
+    }
+
+    #[test]
+    fn signing_and_verify_throughput_smoke() {
+        // Perf sanity for T010 step 2: signing must not collapse oplog
+        // throughput. This isolates the crypto hot path (signing_bytes + Ed25519
+        // sign + verify) from iroh hashing/IO so the numbers are stable. Run
+        // with `--nocapture` to record throughput; the assertions only guard
+        // against an order-of-magnitude regression, not against machine speed.
+        const N: usize = 10_000;
+        let (identity, signer) = signed_identity(9);
+
+        let mut entries: Vec<Entry> = (0..N)
+            .map(|i| {
+                Entry::new(
+                    identity.clone(),
+                    "bench",
+                    format!("payload-{i}").as_bytes(),
+                    &[],
+                    Some(LamportClock::new("bench").set_time(i as u64)),
+                )
+            })
+            .collect();
+
+        let sign_start = std::time::Instant::now();
+        for entry in entries.iter_mut() {
+            entry.sign_with(&signer).expect("sign entry");
+        }
+        let sign_elapsed = sign_start.elapsed();
+
+        let verify_start = std::time::Instant::now();
+        for entry in &entries {
+            entry
+                .verify_with_policy(VerificationPolicy::RequireSigned)
+                .expect("verify entry");
+        }
+        let verify_elapsed = verify_start.elapsed();
+
+        let sign_per_sec = N as f64 / sign_elapsed.as_secs_f64();
+        let verify_per_sec = N as f64 / verify_elapsed.as_secs_f64();
+        println!(
+            "entry signing throughput: sign={sign_per_sec:.0} entries/s ({:?} for {N}), \
+             verify={verify_per_sec:.0} entries/s ({:?} for {N})",
+            sign_elapsed, verify_elapsed
+        );
+
+        let min_per_sec = if cfg!(debug_assertions) {
+            25.0
+        } else {
+            1_000.0
+        };
+        assert!(
+            sign_per_sec > min_per_sec,
+            "signing throughput collapsed: {sign_per_sec:.0}/s <= {min_per_sec:.0}/s"
+        );
+        assert!(
+            verify_per_sec > min_per_sec,
+            "verify throughput collapsed: {verify_per_sec:.0}/s <= {min_per_sec:.0}/s"
+        );
+    }
+
+    #[tokio::test]
+    async fn entries_by_author_since_filters_to_boundary() {
+        let client = client().await;
+        let (alice, alice_signer) = signed_identity(4);
+        let (bob, bob_signer) = signed_identity(5);
+        let mut log = Log::new(
+            client.clone(),
+            alice.clone(),
+            LogOptions::new().id("signed"),
+        );
+
+        let mut base = Entry::new(
+            alice.clone(),
+            "signed",
+            b"base",
+            &[],
+            Some(LamportClock::new("a").set_time(1)),
+        );
+        sign_and_hash(&client, &mut base, &alice_signer).await;
+        let base_hash = *base.hash();
+        assert!(log.add_entry(base.clone()));
+
+        let mut alice_entry = Entry::new(
+            alice.clone(),
+            "signed",
+            b"alice",
+            &[EntryOrHash::Hash(base_hash)],
+            Some(LamportClock::new("a").set_time(2)),
+        );
+        sign_and_hash(&client, &mut alice_entry, &alice_signer).await;
+        assert!(log.add_entry(alice_entry.clone()));
+
+        let mut bob_entry = Entry::new(
+            bob.clone(),
+            "signed",
+            b"bob",
+            &[EntryOrHash::Hash(*alice_entry.hash())],
+            Some(LamportClock::new("b").set_time(3)),
+        );
+        sign_and_hash(&client, &mut bob_entry, &bob_signer).await;
+        assert!(log.add_entry(bob_entry));
+
+        let alice_pubkey = hex::decode(alice.pub_key()).unwrap();
+        let entries = log.entries_by_author_since(&alice_pubkey, &[base_hash]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].payload(), b"alice");
+    }
+
+    #[tokio::test]
     async fn set_clock_id() {
-        let id = identity1();
+        let (id, _) = identity1();
         let log = Log::new(client().await, id.clone(), LogOptions::new().id("ABC"));
         assert_eq!(log.clock().id(), id.pub_key());
     }
@@ -79,31 +271,34 @@ mod tests {
     #[tokio::test]
     async fn set_items() {
         let client = client().await;
-        let id = identity1();
-        let e1 = Entry::create(
-            &client,
+        let (id, signer) = identity1();
+        let mut e1 = Entry::new(
             id.clone(),
             "A",
             b"entryA",
             &[],
             Some(LamportClock::new("A")),
         );
-        let e2 = Entry::create(
-            &client,
+        sign_and_hash(&client, &mut e1, &signer).await;
+        let mut e2 = Entry::new(
             id.clone(),
             "A",
             b"entryB",
             &[],
             Some(LamportClock::new("B")),
         );
-        let e3 = Entry::create(
-            &client,
+        sign_and_hash(&client, &mut e2, &signer).await;
+        let mut e3 = Entry::new(
             id.clone(),
             "A",
             b"entryC",
             &[],
             Some(LamportClock::new("C")),
         );
+        sign_and_hash(&client, &mut e3, &signer).await;
+        let e1 = Arc::new(e1);
+        let e2 = Arc::new(e2);
+        let e3 = Arc::new(e3);
         let log = Log::new(client, id, LogOptions::new().id("A").entries(&[e1, e2, e3]));
         assert_eq!(log.len(), 3);
         assert_eq!(log.values()[0].payload(), b"entryA");
@@ -114,10 +309,16 @@ mod tests {
     #[tokio::test]
     async fn set_heads() {
         let client = client().await;
-        let id = identity1();
-        let e1 = Entry::create(&client, id.clone(), "A", b"entryA", &[], None);
-        let e2 = Entry::create(&client, id.clone(), "A", b"entryB", &[], None);
-        let e3 = Entry::create(&client, id.clone(), "A", b"entryC", &[], None);
+        let (id, signer) = identity1();
+        let mut e1 = Entry::new(id.clone(), "A", b"entryA", &[], None);
+        sign_and_hash(&client, &mut e1, &signer).await;
+        let mut e2 = Entry::new(id.clone(), "A", b"entryB", &[], None);
+        sign_and_hash(&client, &mut e2, &signer).await;
+        let mut e3 = Entry::new(id.clone(), "A", b"entryC", &[], None);
+        sign_and_hash(&client, &mut e3, &signer).await;
+        let e1 = Arc::new(e1);
+        let e2 = Arc::new(e2);
+        let e3 = Arc::new(e3);
         let log = Log::new(
             client,
             id,
@@ -133,10 +334,16 @@ mod tests {
     #[tokio::test]
     async fn find_heads() {
         let client = client().await;
-        let id = identity1();
-        let e1 = Entry::create(&client, id.clone(), "A", b"entryA", &[], None);
-        let e2 = Entry::create(&client, id.clone(), "A", b"entryB", &[], None);
-        let e3 = Entry::create(&client, id.clone(), "A", b"entryC", &[], None);
+        let (id, signer) = identity1();
+        let mut e1 = Entry::new(id.clone(), "A", b"entryA", &[], None);
+        sign_and_hash(&client, &mut e1, &signer).await;
+        let mut e2 = Entry::new(id.clone(), "A", b"entryB", &[], None);
+        sign_and_hash(&client, &mut e2, &signer).await;
+        let mut e3 = Entry::new(id.clone(), "A", b"entryC", &[], None);
+        sign_and_hash(&client, &mut e3, &signer).await;
+        let e1 = Arc::new(e1);
+        let e2 = Arc::new(e2);
+        let e3 = Arc::new(e3);
         let log = Log::new(
             client,
             id,
@@ -153,20 +360,22 @@ mod tests {
     #[tokio::test]
     async fn to_string() {
         let expected = "five\n└─four\n  └─three\n    └─two\n      └─one\n";
-        let mut log = Log::new(client().await, identity1(), LogOptions::new().id("A"));
-        log.append("one", None);
-        log.append("two", None);
-        log.append("three", None);
-        log.append("four", None);
-        log.append("five", None);
+        let (identity, signer) = identity1();
+        let mut log = Log::new(client().await, identity, LogOptions::new().id("A"));
+        log.append_signed("one", None, &signer).unwrap();
+        log.append_signed("two", None, &signer).unwrap();
+        log.append_signed("three", None, &signer).unwrap();
+        log.append_signed("four", None, &signer).unwrap();
+        log.append_signed("five", None, &signer).unwrap();
         assert_eq!(log.to_string(), expected);
     }
 
     //fix comparison after implementing genuine hashing
     #[tokio::test]
     async fn get() {
-        let mut log = Log::new(client().await, identity1(), LogOptions::new().id("AAA"));
-        log.append("one", None);
+        let (identity, signer) = identity1();
+        let mut log = Log::new(client().await, identity, LogOptions::new().id("AAA"));
+        log.append_signed("one", None, &signer).unwrap();
         // Valida que podemos recuperar a entrada pelo hash
         let values = log.values();
         let hash = values[0].hash();
@@ -178,18 +387,19 @@ mod tests {
 
     #[tokio::test]
     async fn set_identity() {
-        let id1 = identity1();
+        let (id1, signer1) = identity1();
         let mut log = Log::new(client().await, id1.clone(), LogOptions::new().id("AAA"));
-        log.append("one", None);
+        log.append_signed("one", None, &signer1).unwrap();
         assert_eq!(log.values()[0].clock().id(), id1.pub_key());
         assert_eq!(log.values()[0].clock().time(), 1);
-        let id2 = identity2();
+        let (id2, signer2) = identity2();
         log.set_identity(id2.clone());
-        log.append("two", None);
+        log.append_signed("two", None, &signer2).unwrap();
         assert_eq!(log.values()[1].clock().id(), id2.pub_key());
         assert_eq!(log.values()[1].clock().time(), 2);
-        let id3 = identity3();
-        log.append("three", None);
+        let (id3, signer3) = identity3();
+        log.set_identity(id3.clone());
+        log.append_signed("three", None, &signer3).unwrap();
         assert_eq!(log.values()[2].clock().id(), id3.pub_key());
         assert_eq!(log.values()[2].clock().time(), 3);
     }
@@ -202,10 +412,11 @@ mod tests {
     #[tokio::test]
     async fn serialize() {
         let client = client().await;
-        let mut log = Log::new(client.clone(), identity1(), LogOptions::new().id("AAA"));
-        log.append("one", None);
-        log.append("two", None);
-        log.append("three", None);
+        let (identity, signer) = identity1();
+        let mut log = Log::new(client.clone(), identity, LogOptions::new().id("AAA"));
+        log.append_signed("one", None, &signer).unwrap();
+        log.append_signed("two", None, &signer).unwrap();
+        log.append_signed("three", None, &signer).unwrap();
 
         // Verifica estrutura JSON com o hash atual gerado pelo sistema
         let json_output = log.json();
@@ -225,11 +436,12 @@ mod tests {
 
     #[tokio::test]
     async fn values() {
-        let mut log = Log::new(client().await, identity1(), LogOptions::new());
+        let (identity, signer) = identity1();
+        let mut log = Log::new(client().await, identity, LogOptions::new());
         assert_eq!(log.len(), 0);
-        log.append("hello1", None);
-        log.append("hello2", None);
-        log.append("hello3", None);
+        log.append_signed("hello1", None, &signer).unwrap();
+        log.append_signed("hello2", None, &signer).unwrap();
+        log.append_signed("hello3", None, &signer).unwrap();
         assert_eq!(log.len(), 3);
         assert_eq!(log.values()[0].payload(), b"hello1");
         assert_eq!(log.values()[1].payload(), b"hello2");
@@ -258,7 +470,7 @@ mod tests {
 
     #[tokio::test]
     async fn log_join() {
-        let id = Identity::new("0", "1", Signatures::new("2", "3"));
+        let (id, signer) = signed_identity(24);
         let log_id = "xyz";
         let iroh_client = client().await;
         let mut x = Log::new(
@@ -266,37 +478,40 @@ mod tests {
             id.clone(),
             LogOptions::new().id(log_id),
         );
-        x.append("to", None);
-        x.append("set", None);
-        x.append("your", None);
-        x.append("global", None);
+        x.append_signed("to", None, &signer).unwrap();
+        x.append_signed("set", None, &signer).unwrap();
+        x.append_signed("your", None, &signer).unwrap();
+        x.append_signed("global", None, &signer).unwrap();
 
-        let e2 = Entry::new(id.clone(), log_id, b"second", &[], None);
-        let e3 = Entry::new(id.clone(), log_id, b"third", &[], None);
-        let e1 = Entry::new(
+        let mut e2 = Entry::new(id.clone(), log_id, b"second", &[], None);
+        sign_and_hash(&iroh_client, &mut e2, &signer).await;
+        let mut e3 = Entry::new(id.clone(), log_id, b"third", &[], None);
+        sign_and_hash(&iroh_client, &mut e3, &signer).await;
+        let mut e1 = Entry::new(
             id.clone(),
             log_id,
             b"first",
             &[EntryOrHash::Entry(&e2), EntryOrHash::Entry(&e3)],
             None,
         );
+        sign_and_hash(&iroh_client, &mut e1, &signer).await;
         let es = &[Arc::new(e1), Arc::new(e2), Arc::new(e3)];
         let mut y = Log::new(
             iroh_client.clone(),
             id.clone(),
             LogOptions::new().id(log_id).entries(es),
         );
-        y.append("fifth", None);
-        y.append("seventh", None);
+        y.append_signed("fifth", None, &signer).unwrap();
+        y.append_signed("seventh", None, &signer).unwrap();
 
         let mut z = Log::new(
             iroh_client.clone(),
             id.clone(),
             LogOptions::new().id(log_id).entries(es),
         );
-        z.append("fourth", None);
-        z.append("sixth", None);
-        z.append("eighth", None);
+        z.append_signed("fourth", None, &signer).unwrap();
+        z.append_signed("sixth", None, &signer).unwrap();
+        z.append_signed("eighth", None, &signer).unwrap();
 
         println!("x:\t\t{}\ny:\t\t{}\nz:\t\t{}", x.all(), y.all(), z.all());
 

@@ -103,15 +103,25 @@ pub(crate) fn derive_public(bytes: &[u8]) -> Option<String> {
     if bytes.len() != 32 {
         return None;
     }
-    iroh::SecretKey::try_from(&bytes[..32])
-        .ok()
-        .map(|sk| sk.public().to_string())
+    let mut secret = [0u8; 32];
+    secret.copy_from_slice(bytes);
+    Some(hex::encode(
+        ed25519_dalek::SigningKey::from_bytes(&secret)
+            .verifying_key()
+            .to_bytes(),
+    ))
 }
 
 /// Generate a fresh keypair, returning `(secret_bytes, public_string)`.
 pub(crate) fn new_secret_bytes() -> ([u8; 32], String) {
     let sk = iroh::SecretKey::generate();
-    (sk.to_bytes(), sk.public().to_string())
+    let bytes = sk.to_bytes();
+    let public = hex::encode(
+        ed25519_dalek::SigningKey::from_bytes(&bytes)
+            .verifying_key()
+            .to_bytes(),
+    );
+    (bytes, public)
 }
 
 /// Main IdentityProvider trait.
@@ -165,6 +175,18 @@ impl GuardianDBIdentityProvider {
 
     pub fn public_key(&self) -> NodeId {
         self.secret_key.public()
+    }
+
+    pub fn identity_public_key_hex(&self) -> String {
+        hex::encode(self.get_signing_key().verifying_key().to_bytes())
+    }
+
+    pub fn identity_signature(&self, identity_id: &str) -> Vec<u8> {
+        let signed_data = format!("{}{}", identity_id, self.provider_type);
+        self.get_signing_key()
+            .sign(signed_data.as_bytes())
+            .to_bytes()
+            .to_vec()
     }
 
     /// Creates an instance for use in tests.

@@ -14,13 +14,21 @@ keywords = ["database", "local-first", "p2p", "sql", "decentralized"]
 categories = ["database-implementations", "network-programming", "web-programming", "wasm"]
 
 [features]
-default = ["messaging"]
+default = ["messaging", "entry-signing"]
 # High-level P2P messaging (the `messaging` module): the default DirectChannel
 # transport between peers — one-on-one channels over the backend's shared
 # gossip layer. On by default because it is the built-in transport used by
 # GuardianDB::new; disabling it (--no-default-features) requires supplying
 # `options.direct_channel_factory` explicitly. Adds no extra dependencies.
 messaging = []
+# Per-entry Ed25519 signing enforcement. Signing/verification code is always
+# compiled; this flag controls the DEFAULT `VerificationPolicy` used by every
+# ingest boundary (`Entry::verify`): ON -> `RequireSigned` (reject legacy
+# `v < SIGNED_ENTRY_VERSION` unsigned entries, closing the version-downgrade
+# forgery path); OFF -> `AllowLegacyUnsigned` (upstream-compatible: tolerate
+# pre-signing databases). Consumers with only new, all-signed databases (tixim)
+# enable this; upstream deployments with legacy unsigned data leave it off.
+entry-signing = []
 odm = ["dep:guardian-db-derive", "uuid/v4"]
 # Administration RPC: a loopback socket server that exposes read/ops over a live
 # GuardianDB (the `sentinel` module + `guardian-sentinel-server` binary). Reuses

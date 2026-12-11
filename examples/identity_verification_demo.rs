@@ -115,6 +115,7 @@ fn create_test_entries_with_identities(identities: Vec<Identity>) -> Vec<Entry> 
                 next: vec![],
                 v: 1,
                 clock: LamportClock::new(identity.id()),
+                sig: None,
                 identity: Some(Arc::new(identity)),
             }
         })

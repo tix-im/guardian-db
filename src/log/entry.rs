@@ -2,13 +2,15 @@ use crate::log::access_control::LogEntry;
 use crate::log::identity::Identity;
 use crate::log::lamport_clock::LamportClock;
 use crate::p2p::network::client::IrohClient;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
 use futures::future::join_all;
 use iroh_blobs::Hash;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::cmp::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
+
+pub const SIGNED_ENTRY_VERSION: u32 = 2;
 
 #[derive(Debug)]
 pub enum Error {
@@ -16,6 +18,83 @@ pub enum Error {
     Json(serde_json::Error),
     Io(std::io::Error),
     Other(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryVerifyError {
+    MissingIdentity,
+    MissingSignature,
+    InvalidPublicKey,
+    InvalidSignature,
+    SignerMismatch,
+    Serialization(String),
+}
+
+impl std::fmt::Display for EntryVerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EntryVerifyError::MissingIdentity => write!(f, "entry is missing identity"),
+            EntryVerifyError::MissingSignature => write!(f, "entry is missing signature"),
+            EntryVerifyError::InvalidPublicKey => write!(f, "entry identity public key is invalid"),
+            EntryVerifyError::InvalidSignature => write!(f, "entry signature is invalid"),
+            EntryVerifyError::SignerMismatch => write!(f, "entry signer does not match identity"),
+            EntryVerifyError::Serialization(err) => {
+                write!(f, "entry signing serialization failed: {err}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for EntryVerifyError {}
+
+/// Controls how [`Entry::verify`] treats legacy (`v < SIGNED_ENTRY_VERSION`)
+/// entries that predate per-entry signatures.
+///
+/// The default is chosen at compile time by the `entry-signing` feature: builds
+/// that opt into signing (tixim's consumption) default to [`RequireSigned`],
+/// while upstream builds without the feature stay permissive for their existing
+/// unsigned data. Making the default feature-driven is what gives the
+/// `entry-signing` flag its meaning — with it on, every ingest boundary that
+/// calls [`Entry::verify`] rejects unsigned entries.
+///
+/// [`RequireSigned`]: VerificationPolicy::RequireSigned
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationPolicy {
+    /// Reject any entry that is not carrying a valid signature, including legacy
+    /// `v < SIGNED_ENTRY_VERSION` entries that never had one. This is the policy
+    /// tixim enforces at every remote-ingest boundary so a peer cannot forge
+    /// authorship by downgrading an entry's version and dropping its signature.
+    RequireSigned,
+    /// Accept legacy `v < SIGNED_ENTRY_VERSION` entries without a signature.
+    /// Signed entries (`v >= SIGNED_ENTRY_VERSION`) are still fully verified.
+    /// Provided for upstream compatibility with pre-signing databases.
+    AllowLegacyUnsigned,
+}
+
+impl Default for VerificationPolicy {
+    // Not `#[derive(Default)]`: the default variant is chosen by `cfg`, which a
+    // derive cannot express (clippy sees only the active feature and thinks it
+    // is derivable).
+    #[allow(clippy::derivable_impls)]
+    fn default() -> Self {
+        #[cfg(feature = "entry-signing")]
+        {
+            VerificationPolicy::RequireSigned
+        }
+        #[cfg(not(feature = "entry-signing"))]
+        {
+            VerificationPolicy::AllowLegacyUnsigned
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct EntrySigningBytes<'a> {
+    id: &'a str,
+    payload: &'a [u8],
+    next: &'a [Hash],
+    v: u32,
+    clock: &'a LamportClock,
 }
 
 impl From<crate::guardian::error::GuardianError> for Error {
@@ -77,6 +156,8 @@ pub struct Entry {
     pub next: Vec<Hash>,
     pub v: u32,
     pub clock: LamportClock,
+    #[serde(default)]
+    pub sig: Option<Vec<u8>>,
     // Optional field to store the identity associated with the entry.
     pub identity: Option<Arc<Identity>>,
 }
@@ -146,6 +227,7 @@ impl Entry {
             next: Vec::new(),
             v: 0,
             clock: LamportClock::new(s),
+            sig: None,
             identity: None,
         }
     }
@@ -172,10 +254,77 @@ impl Entry {
             id: log_id.to_owned(),
             payload: data.to_vec(),
             next,
-            v: 1,
+            v: SIGNED_ENTRY_VERSION,
             clock: clock.unwrap_or(LamportClock::new(identity.pub_key())),
+            sig: None,
             identity: Some(Arc::new(identity)),
         }
+    }
+
+    pub fn signing_bytes(&self) -> Result<Vec<u8>, EntryVerifyError> {
+        crate::guardian::serializer::serialize(&EntrySigningBytes {
+            id: &self.id,
+            payload: &self.payload,
+            next: &self.next,
+            v: self.v,
+            clock: &self.clock,
+        })
+        .map_err(|err| EntryVerifyError::Serialization(err.to_string()))
+    }
+
+    pub fn sign_with(&mut self, signer: &SigningKey) -> Result<(), EntryVerifyError> {
+        let identity = self
+            .identity
+            .as_ref()
+            .ok_or(EntryVerifyError::MissingIdentity)?;
+        if identity.pub_key() != hex::encode(signer.verifying_key().to_bytes()) {
+            return Err(EntryVerifyError::SignerMismatch);
+        }
+        self.sig = Some(signer.sign(&self.signing_bytes()?).to_bytes().to_vec());
+        Ok(())
+    }
+
+    /// Verifies the entry under the default [`VerificationPolicy`] (which the
+    /// `entry-signing` feature promotes to [`VerificationPolicy::RequireSigned`]).
+    ///
+    /// All ingest boundaries call this so a single feature switch governs
+    /// whether legacy unsigned entries are tolerated.
+    pub fn verify(&self) -> Result<(), EntryVerifyError> {
+        self.verify_with_policy(VerificationPolicy::default())
+    }
+
+    /// Verifies the entry under an explicit [`VerificationPolicy`].
+    ///
+    /// Under [`RequireSigned`], a `v < SIGNED_ENTRY_VERSION` entry is rejected
+    /// with [`EntryVerifyError::MissingSignature`] rather than accepted, closing
+    /// the version-downgrade forgery path. Signed entries are always fully
+    /// checked (identity present, signature valid over [`Entry::signing_bytes`]
+    /// against the claimed identity's public key) regardless of policy.
+    ///
+    /// [`RequireSigned`]: VerificationPolicy::RequireSigned
+    pub fn verify_with_policy(&self, policy: VerificationPolicy) -> Result<(), EntryVerifyError> {
+        if self.v < SIGNED_ENTRY_VERSION {
+            return match policy {
+                VerificationPolicy::AllowLegacyUnsigned => Ok(()),
+                VerificationPolicy::RequireSigned => Err(EntryVerifyError::MissingSignature),
+            };
+        }
+        let identity = self
+            .identity
+            .as_ref()
+            .ok_or(EntryVerifyError::MissingIdentity)?;
+        let sig = self
+            .sig
+            .as_ref()
+            .ok_or(EntryVerifyError::MissingSignature)?;
+        let signature =
+            Signature::from_slice(sig).map_err(|_| EntryVerifyError::InvalidSignature)?;
+        let public_key = identity
+            .public_key()
+            .ok_or(EntryVerifyError::InvalidPublicKey)?;
+        public_key
+            .verify(&self.signing_bytes()?, &signature)
+            .map_err(|_| EntryVerifyError::InvalidSignature)
     }
 
     /// Locally creates an entry owned by `identity` .
@@ -220,17 +369,12 @@ impl Entry {
     ///
     /// **N.B.** *At the moment stores the entry as JSON, not CBOR DAG.*
     pub async fn hash_entry(client: &IrohClient, entry: &Entry) -> Result<Hash, Error> {
-        let e = json!({
-            "hash": "null",
-            "id": entry.id,
-            "payload": String::from_utf8_lossy(&entry.payload),
-            "next": entry.next.iter().map(|h| hex::encode(h.as_bytes())).collect::<Vec<_>>(),
-            "v": entry.v,
-            "clock": entry.clock,
-        })
-        .to_string();
+        let mut stored_entry = entry.clone();
+        stored_entry.hash = Hash::from([0u8; 32]);
+        let e = crate::guardian::serializer::serialize(&stored_entry)
+            .map_err(|err| Error::Other(format!("Entry serialization error: {err}")))?;
 
-        match client.add_bytes(e.as_bytes().to_vec()).await {
+        match client.add_bytes(e).await {
             Ok(response) => {
                 // Convert the hash string into a Hash.
                 let bytes = hex::decode(&response.hash)

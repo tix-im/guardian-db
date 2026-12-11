@@ -6,8 +6,9 @@ pub use crate::events::EventBus;
 pub use crate::events::EventBus as EventBusImpl;
 use crate::guardian::error::{GuardianError, Result};
 use crate::keystore::RedbKeystore;
-use crate::log::identity::Identity;
+use crate::log::identity::{Identity, Signatures};
 pub use crate::log::identity_provider::Keystore;
+use crate::log::identity_provider::{GuardianDBIdentityProvider, IdentityProvider};
 use crate::p2p::network::{client::IrohClient, config::ClientConfig, core::IrohBackend};
 use crate::traits::{
     AccessControllerConstructor, BaseGuardianDB, CreateDBOptions, DetermineAddressOptions,
@@ -48,6 +49,7 @@ pub struct NewGuardianDBOptions {
     pub message_marshaler: Option<Box<dyn MessageMarshaler<Error = GuardianError>>>,
     pub event_bus: Option<Arc<EventBusImpl>>,
     pub backend: Option<Arc<IrohBackend>>,
+    pub identity_provider: Option<Arc<dyn IdentityProvider>>,
 }
 
 pub struct GuardianDB {
@@ -70,6 +72,7 @@ pub struct GuardianDB {
     event_bus: Arc<EventBusImpl>,
     #[allow(dead_code)]
     message_marshaler: Arc<dyn MessageMarshaler<Error = GuardianError> + Send + Sync>,
+    identity_provider: Arc<dyn IdentityProvider>,
     _monitor_handle: JoinHandle<()>, // Handle for the background task, so it can be cancelled on Drop.
     cancellation_token: CancellationToken,
     emitters: Arc<Emitters>,
@@ -409,13 +412,23 @@ impl GuardianDB {
                     }
                 }
             } else {
-                use crate::log::identity::{DefaultIdentificator, Identificator};
-                let mut identificator = DefaultIdentificator::new();
-                let new_id = identificator.create(&id);
+                let secret_key = iroh::SecretKey::generate();
+                let identity_provider =
+                    Arc::new(GuardianDBIdentityProvider::new_with_secret_key(secret_key));
+                let pub_key = identity_provider.identity_public_key_hex();
+                let pub_sig = hex::encode(identity_provider.identity_signature(&id));
+                options.identity_provider = Some(identity_provider);
+                let new_id = Identity::new(&id, &pub_key, Signatures::new("", &pub_sig));
                 Self::save_identity_to_file(&identity_path, &new_id);
                 new_id
             }
         };
+
+        if options.identity_provider.is_none() {
+            tracing::warn!(
+                "GuardianDB identity loaded without a private signer; signed local appends require an identity_provider"
+            );
+        }
 
         options.identity = Some(identity.clone());
         options.backend = Some(backend);
@@ -522,6 +535,9 @@ impl GuardianDB {
         let directory = options
             .directory
             .unwrap_or_else(|| PathBuf::from("./GuardianDB/in-memory")); // Default for in-memory data.
+        let identity_provider = options
+            .identity_provider
+            .unwrap_or_else(|| Arc::new(GuardianDBIdentityProvider::new()));
 
         // 3. Instantiate the GuardianDB struct.
         let instance = GuardianDB {
@@ -540,6 +556,7 @@ impl GuardianDB {
             access_control_types: Arc::new(RwLock::new(HashMap::new())),
             tracer,
             message_marshaler: message_marshaler_arc,
+            identity_provider,
             cancellation_token: cancellation_token.clone(),
             emitters: Arc::new(emitters),
             // Start the direct channel monitor using the helper function.
@@ -1779,7 +1796,8 @@ impl GuardianDB {
                 }
             },
             access_controller, // AccessController converted from the ManifestParams.
-            cache: None,       // Use the default cache.
+            identity_provider: Some(self.identity_provider.clone()),
+            cache: None, // Use the default cache.
             cache_destroy: None,
             replication_concurrency: None,
             reference_count: None,
