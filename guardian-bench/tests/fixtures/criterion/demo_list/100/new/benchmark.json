@@ -1,0 +1,11 @@
+{
+  "group_id": "demo/list",
+  "function_id": null,
+  "value_str": "100",
+  "throughput": {
+    "Elements": 100
+  },
+  "full_id": "demo/list/100",
+  "directory_name": "demo_list/100",
+  "title": "demo/list/100"
+}

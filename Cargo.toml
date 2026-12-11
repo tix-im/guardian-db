@@ -424,5 +424,6 @@ members = [
     "guardian-db-derive",
     "guardian-compute-sdk",
     "guardian-compute-sdk-macros",
+    "guardian-bench",
 ]
 resolver = "2"
