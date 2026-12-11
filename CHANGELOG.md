@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Existing data** stays readable without a migration step: both key forms are merged by timestamp, and a record moves to the new form the next time it is written. Records already lost cannot be recovered from the local replica. The superseded bare-key entry of an updated or deleted record stays in the namespace, hidden, so its old content is not freed.
   - **Upgrade all peers of a store together.** Peers on 0.20.26 or older do not recognize records written in the new form, and their own writes can still remove bare-key records.
 - **`IrohClient::shutdown` did nothing**, so writes made in the last moments before a clean shutdown could be lost. It now shuts the backend down, which commits pending writes and releases the node's files.
+- **Permissions of `guardian` access controllers were lost.** They went to a placeholder log that is neither persisted nor replicated; they are now records of the backing key-value store, and a controller recreated under the same name finds them again.
 
 ## [0.20.26] - 2026-07-31
 

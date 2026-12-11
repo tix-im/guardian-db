@@ -4,7 +4,9 @@ use crate::access_control::{
     traits::Option as AccessControllerOption,
 };
 use crate::guardian::error::{GuardianError, Result};
-use crate::traits::BaseGuardianDB;
+use crate::stores::kv_store::GuardianDBKeyValue;
+use crate::stores::operation::Operation;
+use crate::traits::{BaseGuardianDB, KeyValueStore, Store};
 use iroh_blobs::Hash;
 use std::sync::Arc;
 use tracing::{debug, error, info, instrument, warn};
@@ -425,277 +427,97 @@ impl crate::traits::GuardianDBKVStoreProvider for GuardianDBAdapter {
         Box<dyn crate::traits::KeyValueStore<Error = GuardianError>>,
         Self::Error,
     > {
-        // Use BaseGuardianDB's create method to create a KeyValueStore.
-        let store = self.base_db.create(address, "keyvalue", options).await?;
+        options.store_type = Some("keyvalue".to_string());
+        // Create the store, or reopen it (with its records) if it already exists.
+        let store = match self.base_db.create(address, "keyvalue", options).await {
+            Ok(store) => store,
+            Err(GuardianError::DatabaseAlreadyExists(existing)) => {
+                self.base_db.open(&existing, options).await?
+            }
+            Err(e) => return Err(e),
+        };
 
-        // Convert it into a KeyValueStore using a wrapper.
         Ok(Box::new(KeyValueStoreAdapter::new(store)))
     }
 }
 
-/// Adapter that converts a generic Store into a specific KeyValueStore.
+/// Adapter that exposes a generic "keyvalue" Store as a KeyValueStore.
+///
+/// Everything is delegated to the underlying store, so records are persisted and
+/// replicated like those of any other key-value store.
 pub struct KeyValueStoreAdapter {
-    store: Arc<dyn crate::traits::Store<Error = GuardianError>>,
+    store: Arc<dyn Store<Error = GuardianError>>,
 }
 
 impl KeyValueStoreAdapter {
     /// Wraps a generic Store in the adapter.
-    pub fn new(store: Arc<dyn crate::traits::Store<Error = GuardianError>>) -> Self {
+    pub fn new(store: Arc<dyn Store<Error = GuardianError>>) -> Self {
         Self { store }
+    }
+
+    /// The concrete store. Reads must go through it, not through `index()`,
+    /// which mirrors records in their stored (payload-codec encoded) form.
+    fn kv(&self) -> Option<&GuardianDBKeyValue> {
+        self.store.as_any().downcast_ref()
+    }
+
+    fn require_kv(&self) -> Result<&GuardianDBKeyValue> {
+        self.kv().ok_or_else(|| {
+            GuardianError::Store(format!(
+                "Incorrect store type. Expected: keyvalue, found: {}",
+                self.store.store_type()
+            ))
+        })
     }
 }
 
 #[async_trait::async_trait]
-impl crate::traits::Store for KeyValueStoreAdapter {
+impl Store for KeyValueStoreAdapter {
     type Error = GuardianError;
+
+    #[allow(deprecated)]
+    fn events(&self) -> &dyn crate::events::EmitterInterface {
+        self.store.events()
+    }
+
+    async fn close(&self) -> Result<()> {
+        self.store.close().await
+    }
 
     fn address(&self) -> &dyn crate::address::Address {
         self.store.address()
+    }
+
+    fn index(&self) -> Box<dyn crate::traits::StoreIndex<Error = GuardianError> + Send + Sync> {
+        self.store.index()
     }
 
     fn store_type(&self) -> &str {
         self.store.store_type()
     }
 
-    async fn close(&self) -> std::result::Result<(), Self::Error> {
-        // Close using interior mutability.
-        // Signal the close through the event bus.
-        let event_bus = self.store.event_bus();
-
-        // Build the close event.
-        let close_event = serde_json::json!({
-            "event": "store_closed",
-            "address": self.store.address().to_string(),
-            "timestamp": chrono::Utc::now().to_rfc3339()
-        });
-
-        // Emit the close event (not critical if it fails).
-        if let Ok(emitter) = event_bus.emitter::<serde_json::Value>().await {
-            let _ = emitter.emit(close_event);
-        }
-
-        // Log the close.
-        tracing::info!("Store adapter closed: {}", self.store.address());
-        Ok(())
-    }
-
-    async fn drop(&self) -> std::result::Result<(), Self::Error> {
-        // Drop with resource cleanup.
-        // First close normally.
-        self.close().await?;
-
-        // Perform additional drop-specific cleanup.
-        let op_log = self.store.op_log();
-
-        // Force a log flush if possible (using try_write to avoid deadlock).
-        if let Some(log_guard) = op_log.try_write() {
-            // Ensure all pending operations are persisted.
-            // (The log manages its own persistence, we just signal it.)
-            drop(log_guard);
-        }
-
-        tracing::debug!("Store adapter dropped: {}", self.store.address());
-        Ok(())
-    }
-
-    fn events(&self) -> &dyn crate::events::EmitterInterface {
-        // events() is deprecated.
-        unimplemented!("events() is deprecated, use event_bus() instead")
-    }
-
-    fn index(&self) -> Box<dyn crate::traits::StoreIndex<Error = Self::Error> + Send + Sync> {
-        self.store.index()
-    }
-
     fn cache(&self) -> Arc<dyn crate::data_store::Datastore> {
         self.store.cache()
     }
 
-    async fn load(&self, amount: usize) -> std::result::Result<(), Self::Error> {
-        // Implementation of load using the store's client.
-        let client = self.store.client();
-        let op_log = self.store.op_log();
-
-        // Load entries from Iroh up to the specified limit.
-        let mut loaded_count = 0;
-
-        // Get the current heads of the log.
-        let heads = {
-            let log_guard = op_log.read();
-            log_guard.heads().clone()
-        };
-
-        // For each head, load entries from Iroh.
-        for head_entry in heads {
-            if loaded_count >= amount {
-                break;
-            }
-
-            // Try to load the entry from Iroh using cat_bytes with the hash string.
-            let head_hash = head_entry.hash();
-            let head_hash_str = hex::encode(head_hash.as_bytes());
-            if let Ok(data) = client.cat_bytes(&head_hash_str).await {
-                // Process the loaded data using postcard.
-                if let Ok(entry) =
-                    crate::guardian::serializer::deserialize::<crate::log::entry::Entry>(&data)
-                {
-                    // Add the entry to the log if it does not exist yet.
-                    let entry_hash = entry.hash();
-                    {
-                        let mut log_guard = op_log.write();
-                        if !log_guard.has(entry_hash) {
-                            // Serialize the entry to add it to the log.
-                            let entry_bytes =
-                                crate::guardian::serializer::serialize(&entry).unwrap_or_default();
-                            log_guard.append(&String::from_utf8_lossy(&entry_bytes), None);
-                            loaded_count += 1;
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(())
+    async fn drop(&self) -> Result<()> {
+        Store::drop(self.store.as_ref()).await
     }
 
-    async fn sync(
-        &self,
-        heads: Vec<crate::log::entry::Entry>,
-    ) -> std::result::Result<(), Self::Error> {
-        // Implementation of sync with the provided heads.
-        let op_log = self.store.op_log();
-        let client = self.store.client();
+    async fn load(&self, amount: usize) -> Result<()> {
+        self.store.load(amount).await
+    }
 
-        // For each provided head, sync the entries.
-        for head_entry in heads {
-            // Check whether we already have this entry.
-            {
-                let log_guard = op_log.read();
-                if log_guard.has(head_entry.hash()) {
-                    continue; // We already have this entry.
-                }
-            }
-
-            // Load the entry and its dependencies from Iroh.
-            let mut entries_to_add = Vec::new();
-            let mut queue = vec![head_entry.clone()];
-
-            while let Some(entry) = queue.pop() {
-                entries_to_add.push(entry.clone());
-
-                // Load parent entries (next).
-                for next_hash in &entry.next {
-                    // Use the hash string directly with cat_bytes.
-                    let next_hash_str = hex::encode(next_hash.as_bytes());
-                    if let Ok(data) = client.cat_bytes(&next_hash_str).await
-                        && let Ok(parent_entry) = crate::guardian::serializer::deserialize::<
-                            crate::log::entry::Entry,
-                        >(&data)
-                    {
-                        let log_guard = op_log.read();
-                        if !log_guard.has(parent_entry.hash()) {
-                            drop(log_guard);
-                            queue.push(parent_entry);
-                        }
-                    }
-                }
-            }
-
-            // Add all entries to the log in reverse order.
-            {
-                let mut log_guard = op_log.write();
-                for entry in entries_to_add.iter().rev() {
-                    if !log_guard.has(entry.hash()) {
-                        let entry_bytes =
-                            crate::guardian::serializer::serialize(entry).unwrap_or_default();
-                        log_guard.append(&String::from_utf8_lossy(&entry_bytes), None);
-                    }
-                }
-            }
-        }
-
-        Ok(())
+    async fn sync(&self, heads: Vec<crate::log::entry::Entry>) -> Result<()> {
+        self.store.sync(heads).await
     }
 
     async fn load_more_from(&self, amount: u64, entries: Vec<crate::log::entry::Entry>) {
-        // Implementation of load_more_from starting from the provided entries.
-        let op_log = self.store.op_log();
-        let client = self.store.client();
-        let mut loaded_count = 0u64;
-
-        for entry in entries {
-            if loaded_count >= amount {
-                break;
-            }
-
-            // Load previous entries (next) recursively.
-            for next_hash in &entry.next {
-                if loaded_count >= amount {
-                    break;
-                }
-
-                // Use the hash string directly with cat_bytes.
-                let next_hash_str = hex::encode(next_hash.as_bytes());
-                if let Ok(data) = client.cat_bytes(&next_hash_str).await
-                    && let Ok(parent_entry) =
-                        crate::guardian::serializer::deserialize::<crate::log::entry::Entry>(&data)
-                {
-                    // Check whether we already have this entry.
-                    let should_add = {
-                        let log_guard = op_log.read();
-                        !log_guard.has(parent_entry.hash())
-                    };
-
-                    if should_add {
-                        // Add the entry to the log using try_write.
-                        if let Some(mut log_guard) = op_log.try_write() {
-                            let entry_bytes = crate::guardian::serializer::serialize(&parent_entry)
-                                .unwrap_or_default();
-                            log_guard.append(&String::from_utf8_lossy(&entry_bytes), None);
-                            loaded_count += 1;
-                        }
-                    }
-                }
-            }
-        }
+        self.store.load_more_from(amount, entries).await
     }
 
-    async fn load_from_snapshot(&self) -> std::result::Result<(), Self::Error> {
-        // Implementation of load_from_snapshot.
-        let client = self.store.client();
-        let op_log = self.store.op_log();
-        let store_address = self.store.address();
-        let snapshot_path = format!("{}/snapshot", store_address);
-
-        // Try to load the snapshot from Iroh using cat_bytes.
-        if let Ok(snapshot_data) = client.cat_bytes(&snapshot_path).await
-            && let Ok(snapshot) = crate::guardian::serializer::deserialize::<
-                Vec<crate::log::entry::Entry>,
-            >(&snapshot_data)
-        {
-            // Load all entries from the snapshot.
-            let mut log_guard = op_log.write();
-            for entry in &snapshot {
-                if !log_guard.has(entry.hash()) {
-                    let entry_bytes =
-                        crate::guardian::serializer::serialize(entry).unwrap_or_default();
-                    log_guard.append(&String::from_utf8_lossy(&entry_bytes), None);
-                }
-            }
-
-            drop(log_guard);
-
-            // Log the successful load.
-            tracing::info!(
-                "Successfully loaded {} entries from snapshot",
-                snapshot.len()
-            );
-
-            return Ok(());
-        }
-
-        // If there is no snapshot, return Ok (it is not an error).
-        Ok(())
+    async fn load_from_snapshot(&self) -> Result<()> {
+        self.store.load_from_snapshot().await
     }
 
     fn op_log(&self) -> Arc<parking_lot::RwLock<crate::log::Log>> {
@@ -714,71 +536,16 @@ impl crate::traits::Store for KeyValueStoreAdapter {
         self.store.identity()
     }
 
-    fn access_controller(&self) -> &dyn crate::access_control::traits::AccessController {
+    fn access_controller(&self) -> &dyn AccessController {
         self.store.access_controller()
     }
 
     async fn add_operation(
         &self,
-        op: crate::stores::operation::Operation,
+        op: Operation,
         on_progress_callback: Option<crate::traits::ProgressCallback>,
-    ) -> std::result::Result<crate::log::entry::Entry, Self::Error> {
-        // Implementation of add_operation.
-        // Since we hold Arc<Store>, we use interior mutability through the oplog.
-        let op_log = self.store.op_log();
-        let identity = self.store.identity();
-        let client = self.store.client();
-
-        // Serialize the operation using postcard.
-        let payload = crate::guardian::serializer::serialize(&op)
-            .map_err(|e| GuardianError::Store(format!("Failed to serialize operation: {}", e)))?;
-
-        // Get the current heads.
-        let heads = {
-            let log_guard = op_log.read();
-            log_guard.heads()
-        };
-
-        let store_id = self.store.db_name();
-        let next_hashes: Vec<crate::log::entry::EntryOrHash> = heads
-            .iter()
-            .map(|entry| crate::log::entry::EntryOrHash::Entry(entry.as_ref()))
-            .collect();
-
-        let entry = crate::log::entry::Entry::new(
-            identity.clone(),
-            store_id,
-            &payload,
-            &next_hashes,
-            None, // clock
-        );
-
-        // Store the entry in Iroh using add_bytes.
-        let entry_data = crate::guardian::serializer::serialize(&entry)
-            .map_err(|e| GuardianError::Store(format!("Failed to serialize entry: {}", e)))?;
-
-        let _add_response = client
-            .add_bytes(entry_data.clone())
-            .await
-            .map_err(|e| GuardianError::Store(format!("Failed to store entry: {}", e)))?;
-
-        // Add the entry to the log using the proper append.
-        {
-            let mut log_guard = op_log.write();
-            let entry_str = String::from_utf8_lossy(&entry_data).to_string();
-            log_guard.append(&entry_str, None);
-        }
-
-        // Call the progress callback if provided.
-        if let Some(callback) = on_progress_callback {
-            // Send the entry through the channel.
-            if (callback.send(entry.clone()).await).is_err() {
-                // If it fails, just warn.
-                tracing::warn!("Failed to send progress callback");
-            }
-        }
-
-        Ok(entry)
+    ) -> Result<crate::log::entry::Entry> {
+        self.store.add_operation(op, on_progress_callback).await
     }
 
     fn span(&self) -> Arc<tracing::Span> {
@@ -799,127 +566,33 @@ impl crate::traits::Store for KeyValueStoreAdapter {
 }
 
 #[async_trait::async_trait]
-impl crate::traits::KeyValueStore for KeyValueStoreAdapter {
+impl KeyValueStore for KeyValueStoreAdapter {
     fn keys(&self) -> Vec<String> {
-        self.all().into_keys().collect()
-    }
-
-    async fn put(
-        &self,
-        key: &str,
-        value: Vec<u8>,
-    ) -> std::result::Result<crate::stores::operation::Operation, Self::Error> {
-        // Put operation.
-        let operation = crate::stores::operation::Operation::new(
-            Some(key.to_string()),
-            "PUT".to_string(),
-            Some(value),
-        );
-
-        // Since we hold Arc<Store>, we use interior mutability through the oplog.
-        // The operation is persisted directly in the store's log.
-        let op_log = self.store.op_log();
-
-        // Serialize the operation with postcard and convert it to a lossy string.
-        let operation_bytes = crate::guardian::serializer::serialize(&operation)
-            .map_err(|e| GuardianError::Store(format!("Failed to serialize operation: {}", e)))?;
-        let entry_data = String::from_utf8_lossy(&operation_bytes).to_string();
-
-        {
-            let mut log_guard = op_log.write();
-            log_guard.append(&entry_data, None);
-        }
-
-        Ok(operation)
-    }
-
-    async fn get(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, Self::Error> {
-        // Search the store's oplog for entries containing the key.
-        let op_log = self.store.op_log();
-        let log_guard = op_log.read();
-
-        // Look for the most recent entry with the key.
-        for entry in log_guard.values().into_iter().rev() {
-            let operation_data = entry.payload();
-            // Deserialize the operation using postcard.
-            if let Ok(operation) = crate::guardian::serializer::deserialize::<
-                crate::stores::operation::Operation,
-            >(operation_data)
-                && let Some(op_key) = &operation.key
-            {
-                if op_key == key && operation.op == "PUT" {
-                    return Ok(Some(operation.value));
-                } else if op_key == key && operation.op == "DELETE" {
-                    return Ok(None);
-                }
-            }
-        }
-
-        Ok(None)
-    }
-
-    async fn delete(
-        &self,
-        key: &str,
-    ) -> std::result::Result<crate::stores::operation::Operation, Self::Error> {
-        // Delete operation.
-        let operation = crate::stores::operation::Operation::new(
-            Some(key.to_string()),
-            "DELETE".to_string(),
-            None,
-        );
-
-        // Since we hold Arc<Store>, we use interior mutability through the oplog.
-        // The operation is persisted directly in the store's log.
-        let op_log = self.store.op_log();
-
-        // Serialize the operation with postcard and convert it to a lossy string.
-        let operation_bytes = crate::guardian::serializer::serialize(&operation)
-            .map_err(|e| GuardianError::Store(format!("Failed to serialize operation: {}", e)))?;
-        let entry_data = String::from_utf8_lossy(&operation_bytes).to_string();
-
-        {
-            let mut log_guard = op_log.write();
-            log_guard.append(&entry_data, None);
-        }
-
-        Ok(operation)
+        self.kv().map(|kv| kv.keys()).unwrap_or_default()
     }
 
     fn all(&self) -> std::collections::HashMap<String, Vec<u8>> {
-        // Build a HashMap with all key-value pairs from the store.
-        let mut result = std::collections::HashMap::new();
-        let op_log = self.store.op_log();
-        let log_guard = op_log.read();
-
-        // Process all entries in the oplog.
-        for entry in log_guard.values() {
-            let operation_data = entry.payload();
-            // Deserialize the operation using postcard.
-            if let Ok(operation) = crate::guardian::serializer::deserialize::<
-                crate::stores::operation::Operation,
-            >(operation_data)
-                && let Some(key) = &operation.key
-            {
-                match operation.op.as_str() {
-                    "PUT" => {
-                        result.insert(key.clone(), operation.value);
-                    }
-                    "DELETE" => {
-                        result.remove(key);
-                    }
-                    _ => {} // Ignore other operations.
-                }
-            }
-        }
-
-        result
+        self.kv().map(|kv| kv.all()).unwrap_or_default()
     }
 
-    async fn share_ticket(&self) -> std::result::Result<String, Self::Error> {
-        // This adapter is based on the oplog/access-control, not on iroh-docs.
-        Err(GuardianError::Store(
-            "share_ticket is not supported by KeyValueStoreAdapter".to_string(),
-        ))
+    async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        self.require_kv()?.get_impl(key).await
+    }
+
+    async fn put(&self, key: &str, value: Vec<u8>) -> Result<Operation> {
+        self.require_kv()?.put_impl(key, value).await
+    }
+
+    /// Deleting a missing key is not an error.
+    async fn delete(&self, key: &str) -> Result<Operation> {
+        let kv = self.require_kv()?;
+        if !kv.contains_key(key) {
+            return Ok(Operation::new(Some(key.into()), "DEL".into(), None));
+        }
+        kv.delete_impl(key).await
+    }
+
+    async fn share_ticket(&self) -> Result<String> {
+        self.require_kv()?.share_ticket().await
     }
 }

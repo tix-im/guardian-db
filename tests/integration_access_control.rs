@@ -269,6 +269,7 @@ async fn test_guardian_db_access_controller_persistence() {
     // Criar params com skip_manifest=true para evitar busca de manifest
     use guardian_db::access_control::manifest::ManifestParams;
     let mut params = CreateAccessControllerOptions::default();
+    params.set_name("persisted-permissions".to_string());
     params.set_type("guardian".to_string());
     params.set_access("write".to_string(), vec!["alice".to_string()]);
 
@@ -301,6 +302,21 @@ async fn test_guardian_db_access_controller_persistence() {
 
     tracing::info!("✓ Permissions persisted: {:?}", write_users);
 
+    controller.revoke("write", "bob").await.expect("revoke bob");
+    // Revogar uma permissão inexistente não é um erro.
+    controller
+        .revoke("other", "bob")
+        .await
+        .expect("revoke none");
+    assert_eq!(
+        controller.get_authorized_by_role("write").await.unwrap(),
+        ["alice"]
+    );
+    controller
+        .grant("write", "carol")
+        .await
+        .expect("grant carol");
+
     // Save controller
     let _manifest = controller.save().await.expect("Failed to save controller");
 
@@ -313,6 +329,40 @@ async fn test_guardian_db_access_controller_persistence() {
         .expect("Failed to close controller");
 
     tracing::info!("✓ GuardianDBAccessController persistence test completed");
+}
+
+/// Permissões concedidas sobrevivem a um reinício do nó.
+#[test]
+fn test_guardian_db_access_controller_survives_restart() {
+    use guardian_db::access_control::manifest::ManifestParams;
+    use guardian_db::access_control::{
+        GuardianDBAdapter, acl_guardian::GuardianDBAccessController,
+    };
+    use guardian_db::guardian::GuardianDB;
+
+    async fn open(db: Arc<GuardianDB>) -> GuardianDBAccessController {
+        let mut params = CreateAccessControllerOptions::default();
+        params.set_name("restarted-permissions".to_string());
+        params.set_access("write".to_string(), vec!["alice".to_string()]);
+        GuardianDBAccessController::new(Arc::new(GuardianDBAdapter::new(db)), Box::new(params))
+            .await
+            .expect("open controller")
+    }
+
+    let dir = tempfile::TempDir::new().unwrap();
+    TestNode::run_once(dir.path(), |db| async move {
+        let controller = open(db).await;
+        controller.grant("write", "bob").await.unwrap();
+        controller.grant("write", "carol").await.unwrap();
+        controller.revoke("write", "bob").await.unwrap();
+        controller.close().await.unwrap();
+    });
+    TestNode::run_once(dir.path(), |db| async move {
+        let controller = open(db).await;
+        let mut users = controller.get_authorized_by_role("write").await.unwrap();
+        users.sort();
+        assert_eq!(users, ["alice", "carol"]);
+    });
 }
 
 #[tokio::test]
