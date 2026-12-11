@@ -3,6 +3,7 @@
 use crate::common::knobs::Profile;
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -56,6 +57,8 @@ pub struct GlobalArgs {
 pub enum Command {
     /// Print or write an envelope with only run, build and host filled in.
     Env,
+    /// Run a CRUD workload against one kind of store.
+    Workload(Box<crate::workload::WorkloadArgs>),
     /// Run prebuilt criterion bench executables.
     #[command(subcommand)]
     Criterion(crate::criterion::CriterionCommand),
@@ -82,6 +85,27 @@ fn parse_key_value(value: &str) -> Result<(String, String), String> {
     }
 }
 
+/// Parses `250us`, `500ms`, `30s`, `1.5s`, `2m` or `1h`.
+pub fn parse_duration(value: &str) -> Result<Duration, String> {
+    let value = value.trim();
+    let split = value
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .ok_or_else(|| format!("duration `{value}` needs a unit (us, ms, s, m, h)"))?;
+    let (number, unit) = value.split_at(split);
+    let number: f64 = number
+        .parse()
+        .map_err(|_| format!("invalid duration `{value}`"))?;
+    let seconds = match unit.trim() {
+        "us" | "µs" => 1e-6,
+        "ms" => 1e-3,
+        "s" => 1.0,
+        "m" | "min" => 60.0,
+        "h" => 3600.0,
+        other => return Err(format!("unknown duration unit `{other}` in `{value}`")),
+    };
+    Duration::try_from_secs_f64(number * seconds).map_err(|e| format!("`{value}`: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,6 +114,18 @@ mod tests {
     #[test]
     fn command_definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
+        assert_eq!(parse_duration("30s").unwrap(), Duration::from_secs(30));
+        assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
+        assert_eq!(parse_duration("1.5s").unwrap(), Duration::from_millis(1500));
+        assert_eq!(parse_duration("200us").unwrap(), Duration::from_micros(200));
+        for bad in ["", "5", "s", "5 parsecs", "1.2.3s"] {
+            assert!(parse_duration(bad).is_err(), "`{bad}` should not parse");
+        }
     }
 
     #[test]

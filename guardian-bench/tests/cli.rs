@@ -58,6 +58,31 @@ impl Bench {
     }
 }
 
+fn value(envelope: &Envelope, benchmark: &str, measure: &str) -> f64 {
+    envelope
+        .bmf
+        .get(benchmark)
+        .and_then(|m| m.get(measure))
+        .unwrap_or_else(|| panic!("no {measure} for {benchmark} in {:?}", envelope.bmf))
+        .value
+}
+
+fn names(envelope: &Envelope) -> Vec<&str> {
+    envelope.bmf.keys().map(String::as_str).collect()
+}
+
+/// The invariants of any successful workload result.
+fn check_workload(envelope: &Envelope, benchmark: &str, ops: u64) {
+    let get = |measure: &str| value(envelope, benchmark, measure);
+    assert_eq!(get("errors"), 0.0, "{:?}", envelope.details[benchmark]);
+    assert!(get("throughput") > 0.0);
+    assert!(get("latency-p50") <= get("latency-p95"));
+    assert!(get("latency-p95") <= get("latency-p99"));
+    assert!(get("latency-p99") <= get("latency-max"));
+    assert!(get("rss-peak") > 0.0 || !cfg!(target_os = "linux"));
+    assert_eq!(envelope.details[benchmark]["completed"], ops);
+}
+
 #[test]
 fn env_describes_the_run() {
     let bench = Bench::new();
@@ -86,6 +111,90 @@ fn env_describes_the_run() {
     let output = bench.run(&["env"]);
     let printed: Envelope = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(printed.schema, "guardian-bench/v1");
+}
+
+#[test]
+fn workload_noop() {
+    let bench = Bench::new();
+    let envelope = bench.assert_ok(&["workload", "noop", "--ops", "5000", "--clients", "1,3"]);
+    assert_eq!(
+        names(&envelope),
+        [
+            "workload/noop/a/c1",
+            "workload/noop/a/c3",
+            "workload/noop/load"
+        ]
+    );
+    check_workload(&envelope, "workload/noop/a/c1", 5000);
+    check_workload(&envelope, "workload/noop/a/c3", 5000);
+}
+
+#[test]
+fn workload_kv_with_every_operation() {
+    let bench = Bench::new();
+    let mix = "custom:r=2,u=1,i=1,s=1,d=1";
+    let args = ["--records", "20", "--ops", "60", "--clients", "2"];
+    let envelope = bench.assert_ok(&[&["workload", "kv", "--mix", mix], &args[..]].concat());
+    let name = format!("workload/kv/{mix}/c2");
+    check_workload(&envelope, &name, 60);
+    check_workload(&envelope, "workload/kv/load", 20);
+    assert!(value(&envelope, &name, "disk-size") > 0.0);
+    assert_eq!(
+        std::fs::read_dir(bench.data()).unwrap().count(),
+        0,
+        "run data is removed"
+    );
+}
+
+#[test]
+fn load_only_and_kept_data() {
+    let bench = Bench::new();
+    let load = ["workload", "document", "--mix", "load", "--records", "5"];
+    let envelope = bench.assert_ok(&[&["--keep-data"], &load[..]].concat());
+    assert_eq!(names(&envelope), ["workload/document/load"]);
+    check_workload(&envelope, "workload/document/load", 5);
+    assert_eq!(std::fs::read_dir(bench.data()).unwrap().count(), 1);
+}
+
+#[test]
+fn workload_eventlog() {
+    let bench = Bench::new();
+    let args = ["workload", "eventlog", "--records", "10", "--ops", "30"];
+    for mix in ["a", "d", "e", "f"] {
+        let envelope = bench.assert_ok(&[&args[..], &["--mix", mix]].concat());
+        check_workload(&envelope, &format!("workload/eventlog/{mix}/c1"), 30);
+    }
+}
+
+#[cfg(feature = "sql")]
+#[test]
+fn workload_sql() {
+    let bench = Bench::new();
+    let mix = "custom:r=1,u=1,i=1,s=1,d=1";
+    let args = ["--records", "20", "--ops", "50", "--clients", "2"];
+    for kind in ["sql", "sql-replicated"] {
+        let envelope = bench.assert_ok(&[&["workload", kind, "--mix", mix], &args[..]].concat());
+        check_workload(&envelope, &format!("workload/{kind}/{mix}/c2"), 50);
+    }
+}
+
+#[cfg(feature = "pgwire")]
+#[test]
+fn workload_pgwire() {
+    let bench = Bench::new();
+    let mix = "custom:r=1,u=1,i=1,s=1,d=1";
+    let args = ["--records", "20", "--ops", "50", "--clients", "2"];
+    let envelope = bench.assert_ok(&[&["workload", "pgwire", "--mix", mix], &args[..]].concat());
+    check_workload(&envelope, &format!("workload/pgwire/{mix}/c2"), 50);
+}
+
+#[cfg(not(feature = "sql"))]
+#[test]
+fn missing_feature_is_explained() {
+    let output = Bench::new().run(&["workload", "sql"]);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("without the cargo feature"), "{stderr}");
 }
 
 /// Stands in for a criterion bench executable.
@@ -186,8 +295,11 @@ fn collect_merge_compare_report() {
 fn usage_errors_exit_with_2() {
     let bench = Bench::new();
     for args in [
-        &["nothing"][..],
-        &["--profile", "huge", "env"],
+        &["workload", "nothing"][..],
+        &["workload", "noop", "--mix", "z"],
+        &["workload", "noop", "--ops", "1", "--duration", "1s"],
+        &["workload", "noop", "--mix", "load", "--ops", "1"],
+        &["workload", "noop", "--records", "0"],
         &["collect"],
         &["merge"],
     ] {

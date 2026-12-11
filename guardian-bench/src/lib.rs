@@ -7,7 +7,7 @@
 //! compared across runs.
 //!
 //! ```bash
-//! cargo run -p guardian-bench --release -- collect --criterion-home target/criterion --out new.json
+//! cargo run -p guardian-bench --release -- workload kv --mix a --clients 1,4,16 --out kv.json
 //! cargo run -p guardian-bench --release -- compare old.json new.json
 //! ```
 
@@ -19,9 +19,12 @@ pub mod cli;
 pub mod compare;
 pub mod criterion;
 pub mod envelope;
+pub mod hist;
 pub mod merge;
 pub mod report;
+pub mod resources;
 pub mod sysinfo;
+pub mod workload;
 
 use cli::{Cli, Command, GlobalArgs};
 use envelope::Envelope;
@@ -32,6 +35,29 @@ use tempfile::TempDir;
 pub use common::node::BoxError;
 
 pub type Result<T> = std::result::Result<T, BoxError>;
+
+/// Drives a future on a thread of its own instead of on a runtime worker.
+///
+/// Needed around every write to a key-value or document store. Their write path ends in `Entry::create`, which joins a helper thread and thereby blocks the calling
+/// thread without telling tokio. On a worker that strands the tasks queued there; if one
+/// of them is what the helper is waiting for, the process hangs. It happens within a few
+/// hundred writes when several nodes replicate concurrently.
+pub(crate) async fn on_own_thread<F>(future: F) -> Result<F::Output>
+where
+    F: Future<Output: Send> + Send + 'static,
+{
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::Builder::new()
+        .name("gdb-bench-client".to_string())
+        .spawn(move || {
+            // The receiver is gone if the caller gave up waiting.
+            let _ = sender.send(runtime.block_on(future));
+        })?;
+    receiver
+        .await
+        .map_err(|_| "benchmark client thread panicked".into())
+}
 
 /// What every subcommand needs to know about the invocation.
 pub struct Context {
@@ -117,6 +143,7 @@ pub fn run(cli: Cli, command: Vec<String>) -> Result<u8> {
             }
             Outcome::ok(envelope)
         }
+        Command::Workload(args) => workload::run(&context, args)?,
         Command::Criterion(command) => criterion::run(&context, command)?,
         Command::Collect(args) => criterion::collect(&context, args)?,
         Command::Merge(args) => merge::run(args)?,

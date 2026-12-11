@@ -183,6 +183,15 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
 
 impl BuildInfo {
     pub fn current() -> Self {
+        let mut features = Vec::new();
+        for (enabled, name) in [
+            (cfg!(feature = "pgwire"), "pgwire"),
+            (cfg!(feature = "sql"), "sql"),
+        ] {
+            if enabled {
+                features.push(name.to_string());
+            }
+        }
         let default_profile = if cfg!(debug_assertions) {
             "debug"
         } else {
@@ -195,7 +204,7 @@ impl BuildInfo {
             target: env!("GUARDIAN_BENCH_TARGET").to_string(),
             cargo_profile: non_empty_env("GUARDIANDB_BENCH_BUILD_PROFILE")
                 .unwrap_or_else(|| default_profile.to_string()),
-            features: Vec::new(),
+            features,
         }
     }
 }
