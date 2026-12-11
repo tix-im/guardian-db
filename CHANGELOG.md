@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Benchmark suite** ([#7](https://github.com/wmaslonek/guardian-db/issues/7)): criterion benches for the stores, caches, access controllers, sync, replication, SQL, pgwire, Supabase gateway, vector index and compute; instruction-count benches for a CI regression gate; and `guardian-bench`, an unpublished workspace tool that runs mixed workloads and multi-node replication scenarios and compares results. See `docs/BENCHMARKS.md`. Replaces the deprecated `iroh_gossipsub_performance` bench.
+
 ## [0.20.26] - 2026-07-31
 
 ### Added

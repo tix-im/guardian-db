@@ -7,3 +7,9 @@ dist/
 # Transient iroh node data created by tests/examples (never commit).
 /tmp/
 .claude-tmp/
+
+# Nix build links, direnv state, VM benchmark results (nix/bench/README.md).
+/result
+/result-*
+/bench-results/
+/.direnv/

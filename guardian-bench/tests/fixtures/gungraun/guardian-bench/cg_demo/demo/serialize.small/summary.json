@@ -1,0 +1,60 @@
+{
+  "version": "7",
+  "module_path": "cg_demo::demo::serialize",
+  "id": "small",
+  "profiles": [
+    {
+      "tool": "Callgrind",
+      "data": {
+        "parts": [],
+        "total": {
+          "metrics": {
+            "Ir": {
+              "change": null,
+              "values": {
+                "new": 12345,
+                "old": 1
+              }
+            },
+            "EstimatedCycles": {
+              "change": null,
+              "values": {
+                "new": 20000
+              }
+            }
+          },
+          "regressions": []
+        }
+      }
+    },
+    {
+      "tool": "DHAT",
+      "data": {
+        "parts": [],
+        "total": {
+          "metrics": {
+            "TotalBytes": {
+              "change": null,
+              "values": {
+                "new": 4096
+              }
+            },
+            "TotalBlocks": {
+              "change": null,
+              "values": {
+                "new": 7
+              }
+            },
+            "AtTEndBytes": {
+              "change": null,
+              "values": {
+                "old": 3
+              }
+            }
+          },
+          "regressions": []
+        }
+      }
+    }
+  ]
+}

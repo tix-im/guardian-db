@@ -228,7 +228,7 @@ RUST_LOG=debug cargo test
 # Integration tests
 cargo test --test integration
 
-# Benchmarks
+# Benchmarks (see docs/BENCHMARKS.md)
 cargo bench
 ```
 

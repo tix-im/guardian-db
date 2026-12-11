@@ -850,6 +850,9 @@ cargo test --features odm odm
 
 # P2P/integration tests are sensitive to ordering — run single-threaded:
 cargo test --test integration_replication -- --test-threads=1
+# Benchmark suite: stores, replication, SQL and more (docs/BENCHMARKS.md)
+cargo bench --bench store_benchmarks
+
 # Benchmark features like queries, read operations, concurrency
 cargo test --features odm --test odm_benchmark_reliability
 cargo bench --features odm --bench odm_benchmark

@@ -1,0 +1,11 @@
+{
+  "group_id": "demo/hash",
+  "function_id": "hash",
+  "value_str": "64B",
+  "throughput": {
+    "Bytes": 64
+  },
+  "full_id": "demo/hash/hash/64B",
+  "directory_name": "demo_hash/hash/64B",
+  "title": "demo/hash/hash/64B"
+}
