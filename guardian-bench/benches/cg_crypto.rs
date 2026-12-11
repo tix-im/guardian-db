@@ -9,6 +9,8 @@
 //! cargo run -p guardian-bench -- collect --callgrind-home target/gungraun --out counts.json
 //! ```
 
+mod support;
+
 use guardian_bench::common::{ident, payload, rt};
 use guardian_db::log::identity::Identity;
 use guardian_db::log::identity_provider::{GuardianDBIdentityProvider, IdentityProvider};
@@ -17,8 +19,6 @@ use gungraun::prelude::*;
 use std::hint::black_box;
 use tokio::runtime::Runtime;
 
-/// Keys are random. Signing does the same work for every key; verification does not, and its
-/// count varies by up to about 1% between runs.
 struct Fixture {
     runtime: Runtime,
     provider: GuardianDBIdentityProvider,
@@ -29,8 +29,8 @@ struct Fixture {
 fn fixture(message_bytes: usize) -> Fixture {
     Fixture {
         runtime: rt::current_thread(),
-        provider: GuardianDBIdentityProvider::new(),
-        identity: ident::identity("bench-callgrind"),
+        provider: GuardianDBIdentityProvider::new_with_secret_key(support::fixed_key()),
+        identity: support::fixed_identity(),
         message: payload::bytes(1, message_bytes),
     }
 }

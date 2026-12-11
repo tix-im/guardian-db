@@ -9,6 +9,8 @@
 //! cargo run -p guardian-bench -- collect --callgrind-home target/gungraun --out counts.json
 //! ```
 
+mod support;
+
 use guardian_bench::common::{ident, rt};
 use guardian_db::access_control::acl_simple::SimpleAccessController;
 use guardian_db::access_control::traits::AccessController;
@@ -38,7 +40,7 @@ struct Fixture {
 }
 
 fn fixture(writers: impl FnOnce(&Identity) -> Vec<String>) -> Fixture {
-    let identity = ident::identity("bench-writer");
+    let identity = support::fixed_identity();
     Fixture {
         runtime: rt::current_thread(),
         provider: GuardianDBIdentityProvider::new(),
@@ -84,8 +86,7 @@ fn can_append(fixture: &Fixture) -> bool {
         .is_ok()
 }
 
-// Includes verifying the identity's signatures, which every accepted append does. With the
-// random keys of each run, that part varies by up to about 1%.
+// Includes verifying the identity's signatures, which every accepted append does.
 #[library_benchmark]
 #[bench::wildcard(args = (0), setup = wildcard)]
 #[bench::keys_1(args = (1), setup = authorized)]
